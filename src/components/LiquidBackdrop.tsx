@@ -1,3 +1,4 @@
+import { LinearGradient } from 'expo-linear-gradient';
 import { Platform, StyleSheet, View, ViewStyle } from 'react-native';
 import { useAppTheme } from '../theme/styles';
 
@@ -82,9 +83,47 @@ const LIGHT_CARD_ACCENTS: Record<NonNullable<LiquidBackdropProps['accent']>, str
   ].join(', '),
 };
 
+const NATIVE_DARK_VARIANTS: Record<
+  Exclude<LiquidBackdropVariant, 'card'>,
+  readonly [string, string, ...string[]]
+> = {
+  hero: ['#060912', '#091228', '#0E224C', '#163570'],
+  compact: ['#060912', '#0A1530', '#122A5C'],
+  bubble: ['#070C1A', '#0C1A3B', '#15316A'],
+};
+
+const NATIVE_LIGHT_VARIANTS: Record<
+  Exclude<LiquidBackdropVariant, 'card'>,
+  readonly [string, string, ...string[]]
+> = {
+  hero: ['#F2F6FE', '#E7EFFD', '#DAE7FD', '#CCE0FC'],
+  compact: ['#F2F6FE', '#E6EFFD', '#D7E5FD'],
+  bubble: ['#F0F5FE', '#E2ECFD', '#D3E3FC'],
+};
+
+const NATIVE_DARK_CARDS: Record<
+  NonNullable<LiquidBackdropProps['accent']>,
+  readonly [string, string, ...string[]]
+> = {
+  sapphire: ['rgba(255,255,255,0.10)', 'rgba(15,23,42,0.22)', 'rgba(37,99,235,0.28)'],
+  emerald: ['rgba(255,255,255,0.10)', 'rgba(15,23,42,0.22)', 'rgba(16,185,129,0.26)'],
+  indigo: ['rgba(255,255,255,0.10)', 'rgba(15,23,42,0.22)', 'rgba(99,102,241,0.28)'],
+  violet: ['rgba(255,255,255,0.10)', 'rgba(15,23,42,0.22)', 'rgba(139,92,246,0.26)'],
+};
+
+const NATIVE_LIGHT_CARDS: Record<
+  NonNullable<LiquidBackdropProps['accent']>,
+  readonly [string, string, ...string[]]
+> = {
+  sapphire: ['#FFFFFF', '#F3F7FF', '#E2ECFE'],
+  emerald: ['#FFFFFF', '#F2FCF8', '#DCF7EC'],
+  indigo: ['#FFFFFF', '#F4F4FF', '#E4E6FE'],
+  violet: ['#FFFFFF', '#F7F3FF', '#EAE0FE'],
+};
+
 /**
  * Yumuşak fade/gradyen ve Liquid Glass arka plan katmanı.
- * Açık ve Koyu temaya otomatik uyum sağlar.
+ * Web'de CSS radial/linear-gradient, iOS/Android'de ise donanım hızlandırmalı LinearGradient kullanır.
  */
 export default function LiquidBackdrop({
   variant = 'hero',
@@ -105,62 +144,28 @@ export default function LiquidBackdrop({
     return <View pointerEvents="none" style={[StyleSheet.absoluteFill, webStyle]} />;
   }
 
+  if (variant === 'card') {
+    const colors = (isDark ? NATIVE_DARK_CARDS : NATIVE_LIGHT_CARDS)[accent];
+    return (
+      <LinearGradient
+        pointerEvents="none"
+        colors={colors}
+        start={{ x: 0, y: 0 }}
+        end={{ x: 1, y: 1 }}
+        style={StyleSheet.absoluteFill}
+      />
+    );
+  }
+
+  const colors = (isDark ? NATIVE_DARK_VARIANTS : NATIVE_LIGHT_VARIANTS)[variant];
   return (
-    <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-      <View
-        style={[
-          nativeStyles.fadeMid,
-          {
-            backgroundColor: isDark
-              ? 'rgba(14, 35, 77, 0.42)'
-              : 'rgba(191, 219, 254, 0.34)',
-          },
-        ]}
-      />
-      <View
-        style={[
-          nativeStyles.fadeLow,
-          {
-            backgroundColor: isDark
-              ? 'rgba(37, 99, 235, 0.16)'
-              : 'rgba(147, 197, 253, 0.24)',
-          },
-        ]}
-      />
-      <View
-        style={[
-          nativeStyles.fadeEdge,
-          {
-            backgroundColor: isDark
-              ? 'rgba(56, 189, 248, 0.12)'
-              : 'rgba(59, 130, 246, 0.12)',
-          },
-        ]}
-      />
-    </View>
+    <LinearGradient
+      pointerEvents="none"
+      colors={colors}
+      locations={variant === 'hero' ? [0, 0.42, 0.78, 1] : [0, 0.56, 1]}
+      start={{ x: 0.5, y: 0 }}
+      end={{ x: 0.5, y: 1 }}
+      style={StyleSheet.absoluteFill}
+    />
   );
 }
-
-const nativeStyles = StyleSheet.create({
-  fadeMid: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    height: '62%',
-  },
-  fadeLow: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    height: '36%',
-  },
-  fadeEdge: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    height: '16%',
-  },
-});

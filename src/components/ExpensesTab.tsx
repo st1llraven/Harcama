@@ -1775,7 +1775,7 @@ export default function ExpensesTab({
                     style={[sharedStyles.input, styles.bigAmountInput]}
                     placeholder="0"
                     placeholderTextColor={COLORS.subtext}
-                    keyboardType="number-pad"
+                    keyboardType="decimal-pad"
                     value={expenseAmount}
                     autoFocus
                     onFocus={() => {
@@ -1972,7 +1972,7 @@ export default function ExpensesTab({
                     style={sharedStyles.input}
                     placeholder="0"
                     placeholderTextColor={COLORS.subtext}
-                    keyboardType="number-pad"
+                    keyboardType="decimal-pad"
                     value={balanceAmount}
                     onFocus={() => {
                       if (balanceAmount === '0') setBalanceAmount('');
@@ -1989,7 +1989,7 @@ export default function ExpensesTab({
                         style={sharedStyles.input}
                         placeholder="0"
                         placeholderTextColor={COLORS.subtext}
-                        keyboardType="number-pad"
+                        keyboardType="decimal-pad"
                         value={creditDebtInput}
                         onFocus={() => {
                           if (creditDebtInput === '0') setCreditDebtInput('');
@@ -2005,7 +2005,7 @@ export default function ExpensesTab({
                         style={sharedStyles.input}
                         placeholder="0"
                         placeholderTextColor={COLORS.subtext}
-                        keyboardType="number-pad"
+                        keyboardType="decimal-pad"
                         value={remainingCreditLimitInput}
                         onFocus={() => {
                           if (remainingCreditLimitInput === '0')
@@ -2359,7 +2359,7 @@ export default function ExpensesTab({
                 style={[sharedStyles.input, styles.bigAmountInput]}
                 placeholder="0"
                 placeholderTextColor={COLORS.subtext}
-                keyboardType="number-pad"
+                keyboardType="decimal-pad"
                 value={incAmount}
                 autoFocus
                 onFocus={() => {
@@ -2741,11 +2741,13 @@ const createStyles = (COLORS: ThemeColors) =>
   },
   dayCell: {
     borderRadius: 14,
-    paddingVertical: 6,
+    paddingTop: 11,
+    paddingBottom: 11,
     paddingHorizontal: 2,
     alignItems: 'center',
     justifyContent: 'center',
-    minHeight: 48,
+    minHeight: 54,
+    position: 'relative',
   },
   dayNumberCircle: {
     width: 30,
@@ -2763,17 +2765,23 @@ const createStyles = (COLORS: ThemeColors) =>
   dayNumber: {
     fontFamily: FONT_FAMILY,
     fontSize: 14,
+    lineHeight: 18,
     fontWeight: '600',
     fontVariant: ['tabular-nums'],
     color: COLORS.text,
+    textAlign: 'center',
+    includeFontPadding: false,
   },
   cellDotsRow: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 4,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 3,
-    height: 6,
-    marginTop: 4,
+    height: 5,
   },
   microDot: {
     width: 5,

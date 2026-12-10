@@ -1230,7 +1230,7 @@ export default function OverviewTab({
                 style={[sharedStyles.input, styles.bigAmountInput]}
                 placeholder="0"
                 placeholderTextColor={COLORS.subtext}
-                keyboardType="number-pad"
+                keyboardType="decimal-pad"
                 value={expAmount}
                 autoFocus
                 onFocus={() => {
@@ -1467,7 +1467,7 @@ export default function OverviewTab({
                 style={[sharedStyles.input, styles.bigAmountInput]}
                 placeholder="0"
                 placeholderTextColor={COLORS.subtext}
-                keyboardType="number-pad"
+                keyboardType="decimal-pad"
                 value={incAmount}
                 autoFocus
                 onFocus={() => {
