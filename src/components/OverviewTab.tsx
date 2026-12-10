@@ -1,87 +1,78 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
-  KeyboardAvoidingView,
-  Modal,
-  Platform,
   Pressable,
   ScrollView,
-  Share,
   StyleSheet,
-  Switch,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
-import { COLORS, sharedStyles } from '../theme/styles';
 import {
-  ActionHistoryEntry,
+  FONT_FAMILY,
+  LIQUID_GLASS_WEB,
+  ThemeColors,
+  useAppTheme,
+} from '../theme/styles';
+import CheckToggle from './CheckToggle';
+import LiquidBackdrop from './LiquidBackdrop';
+import {
+  AppState,
   CardItem,
+  DailySpendableConfig,
   ExpenseCategoryType,
-  IncomeItem,
+  ExpenseDetailItem,
   MonthData,
+  TabKey,
 } from '../types/budget';
 import {
+  addDaysToDateKey,
+  buildCalendarCells,
+  calculateDailySpendable,
   calculateMonthMetrics,
+  collectScheduledPayments,
   confirmAction,
+  formatDateLabel,
   formatMonthLabel,
   formatTRY,
   getCurrentMonthKey,
   getDaysInMonth,
   getTodayDateKey,
+  isDurationActiveInMonth,
   pad2,
   parseAmount,
-  parseDayOfMonth,
+  WEEKDAYS_TR,
 } from '../utils/budgetUtils';
+import AppModal from './AppModal';
+import { getCreditAvailableLimit } from './CardsTab';
+import {
+  DailyExpenseSaveInput,
+  EXPENSE_CATEGORIES,
+  ExpenseChargeSourceType,
+  IncomeSaveInput,
+} from './ExpensesTab';
 
-const LOW_BUDGET_THRESHOLD = 4000;
-
-export interface IncomeSaveInput {
-  id?: string;
-  name: string;
-  amount: number;
-  payDay: number;
-  isRecurring: boolean;
-  isConfirmed: boolean;
-  cardId?: string;
-  applyToCard: boolean;
-}
-
-interface RecentFeedItem {
-  id: string;
-  kind: 'income' | 'expense' | 'subscription' | 'installment';
-  title: string;
-  subtitle: string;
-  amount: number;
-  isPositive: boolean;
-  timestampMs: number;
-  orderTieBreaker: number;
-}
-
-interface UpcomingPaymentItem {
-  id: string;
-  title: string;
-  kindLabel: string;
-  dueDay: number;
-  daysLeft: number;
-  amount: number;
-}
+const DEFAULT_LOW_BUDGET_THRESHOLD = 4000;
 
 interface Props {
+  appState: AppState;
   month: MonthData;
   cards: CardItem[];
-  history: ActionHistoryEntry[];
-  onUndoLastAction: () => void;
+  lowBalanceThreshold?: number;
+  dailySpendableConfig?: DailySpendableConfig;
+  lastUsedExpenseCardId?: string;
+  lastUsedExpenseSourceType?: ExpenseChargeSourceType;
+  privacyMode?: boolean;
+  onOpenQuickNumpad?: () => void;
+  onOpenSettings: () => void;
+  onNavigateTab: (tab: TabKey) => void;
   onSaveIncome: (input: IncomeSaveInput) => void;
   onToggleIncomeConfirmed: (incomeId: string) => void;
   onDeleteIncome: (incomeId: string) => void;
-}
-
-function getCardAvailableLimitValue(card: CardItem): number {
-  if (card.limitMode === 'manual' && typeof card.availableLimit === 'number') {
-    return Math.max(0, Math.round(card.availableLimit * 100) / 100);
-  }
-  return Math.max(0, Math.round((card.limit - card.balance) * 100) / 100);
+  onToggleSubscriptionCharged: (subId: string, deductWhenCharging?: boolean) => void;
+  onSaveDailyExpense: (input: DailyExpenseSaveInput) => void;
+  onDeleteExpenseDetail: (dateKey: string, itemId: string) => void;
 }
 
 function sanitizeNumericTyping(nextText: string, prevText: string): string {
@@ -107,71 +98,91 @@ function sanitizeNumericTyping(nextText: string, prevText: string): string {
   return digitsAndSep;
 }
 
-function parseTs(iso?: string, fallbackDateKey?: string): number {
-  if (iso) {
-    const parsed = Date.parse(iso);
-    if (!Number.isNaN(parsed) && parsed > 0) return parsed;
-  }
-  if (fallbackDateKey) {
-    const d = Date.parse(fallbackDateKey);
-    if (!Number.isNaN(d)) return d;
-  }
-  return 0;
-}
-
 function hasAnyMonthData(month: MonthData): boolean {
   const hasIncome = (month.incomes?.length ?? 0) > 0;
   const hasSub = (month.subscriptions?.length ?? 0) > 0;
   const hasExpense = Object.keys(month.dailyExpenses ?? {}).length > 0;
   const hasBalance = Object.keys(month.dailyBalances ?? {}).length > 0;
-  const hasSnapshot = Object.keys(month.cardSnapshots ?? {}).length > 0;
-  return hasIncome || hasSub || hasExpense || hasBalance || hasSnapshot;
+  return hasIncome || hasSub || hasExpense || hasBalance;
+}
+
+const CATEGORY_ICONS: Record<string, keyof typeof Ionicons.glyphMap> = {
+  Yemek: 'restaurant-outline',
+  Market: 'cart-outline',
+  Ulaşım: 'car-outline',
+  Alışveriş: 'bag-handle-outline',
+  Faturalar: 'receipt-outline',
+  Eğlence: 'game-controller-outline',
+  Sağlık: 'heart-outline',
+  Diğer: 'pricetag-outline',
+};
+
+function splitCurrencyParts(value: number): { intPart: string; decPart: string } {
+  const safe = Number.isFinite(value) ? value : 0;
+  const isNeg = safe < 0;
+  const abs = Math.abs(Math.round(safe * 100) / 100);
+  const [i, d] = abs.toFixed(2).split('.');
+  const withDots = i.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  return {
+    intPart: `${isNeg ? '-' : ''}${withDots}`,
+    decPart: `,${d} ₺`,
+  };
 }
 
 export default function OverviewTab({
+  appState,
   month,
   cards,
-  history,
-  onUndoLastAction,
+  lowBalanceThreshold = DEFAULT_LOW_BUDGET_THRESHOLD,
+  lastUsedExpenseCardId,
+  lastUsedExpenseSourceType,
+  privacyMode = false,
+  onOpenQuickNumpad,
+  onOpenSettings,
+  onNavigateTab,
   onSaveIncome,
   onToggleIncomeConfirmed,
   onDeleteIncome,
+  onToggleSubscriptionCharged,
+  onSaveDailyExpense,
+  onDeleteExpenseDetail,
 }: Props) {
+  const { colors: COLORS, sharedStyles, isDark } = useAppTheme();
+  const { width: windowWidth } = useWindowDimensions();
+  const isNarrow = windowWidth < 380;
+  const styles = useMemo(
+    () => createStyles(COLORS, isDark, isNarrow),
+    [COLORS, isDark, isNarrow]
+  );
+  const fmt = (val: number) => (privacyMode ? '•••• ₺' : formatTRY(val));
   const metrics = calculateMonthMetrics(month);
   const currentMonthKey = getCurrentMonthKey();
+  const todayKey = getTodayDateKey();
+  const isCurrentMonth = todayKey.startsWith(month.monthKey);
   const isPastMonth = month.monthKey < currentMonthKey;
   const isFutureMonth = month.monthKey > currentMonthKey;
-  const monthHasData = hasAnyMonthData(month);
+  const currentDay = new Date().getDate();
+  const calendarCells = buildCalendarCells(month.monthKey);
 
   const bankCards = cards.filter((c) => c.kind !== 'credit');
   const creditCards = cards.filter((c) => c.kind === 'credit');
+  const hasAnyChargeSource = bankCards.length > 0 || creditCards.length > 0;
 
   const totalCashOnHand =
     Math.round(bankCards.reduce((sum, c) => sum + c.balance, 0) * 100) / 100;
-  const totalCreditLimit =
-    Math.round(creditCards.reduce((sum, c) => sum + c.limit, 0) * 100) / 100;
   const totalCreditDebt =
     Math.round(creditCards.reduce((sum, c) => sum + c.balance, 0) * 100) / 100;
   const totalRemainingCreditLimit =
     Math.round(
-      creditCards.reduce((sum, c) => sum + getCardAvailableLimitValue(c), 0) * 100
+      creditCards.reduce((sum, c) => sum + getCreditAvailableLimit(c), 0) * 100
     ) / 100;
 
-  // Gelecek aylar için planlanan gelir, bekleyen abonelikler ve o ayki taksitler
-  const plannedIncomeSum =
-    Math.round(
-      month.incomes
-        .filter((i) => i.isRecurring !== false)
-        .reduce((s, i) => s + i.amount, 0) * 100
-    ) / 100;
-
-  const pendingSubscriptionsSum =
-    Math.round(
-      month.subscriptions
-        .filter((s) => s.isActive !== false && s.isCharged === false)
-        .reduce((s, x) => s + x.amount, 0) * 100
-    ) / 100;
-
+  const activeMonthIncomes = month.incomes.filter((i) =>
+    isDurationActiveInMonth(i, month.monthKey)
+  );
+  const activeMonthSubscriptions = month.subscriptions.filter((s) =>
+    isDurationActiveInMonth(s, month.monthKey)
+  );
   const activeInstallmentsForMonth = creditCards
     .flatMap((c) => c.installments ?? [])
     .filter(
@@ -180,241 +191,127 @@ export default function OverviewTab({
         (!ins.endMonthKey || ins.endMonthKey >= month.monthKey)
     );
 
+  const recordedBalanceDates = Array.from(
+    new Set([
+      ...Object.keys(month.dailyBalances ?? {}),
+      ...Object.keys(month.cardSnapshots ?? {}),
+    ])
+  ).sort();
+  const latestBalanceDateKey =
+    recordedBalanceDates.length > 0
+      ? recordedBalanceDates[recordedBalanceDates.length - 1]
+      : null;
+
+  const shouldDefaultDeductForDate = (dateKey: string, hasSource: boolean) => {
+    if (!hasSource) return false;
+    if (!latestBalanceDateKey) return true;
+    return dateKey >= latestBalanceDateKey;
+  };
+
+  const isBillingDayBeforeLatestBalance = (billingDay: number) => {
+    if (!latestBalanceDateKey) return false;
+    const clampedDay = Math.min(billingDay, getDaysInMonth(month.monthKey));
+    const billingDateKey = `${month.monthKey}-${pad2(clampedDay)}`;
+    return billingDateKey < latestBalanceDateKey;
+  };
+
+  const spendable = useMemo(() => calculateDailySpendable(appState), [appState]);
+  const targetDaySummary = {
+    targetDay: spendable.targetDay,
+    daysRemaining: spendable.daysRemaining,
+    committed: spendable.committedPayments,
+    net: spendable.netSpendable,
+    daily: spendable.dailyLimit,
+  };
+
+  const todayIncomes = isCurrentMonth
+    ? activeMonthIncomes.filter(
+        (inc) =>
+          inc.isConfirmed !== false &&
+          Math.min(inc.payDay, metrics.daysInMonth) === currentDay
+      )
+    : [];
+  const todayIncomeTotal =
+    Math.round(todayIncomes.reduce((sum, i) => sum + i.amount, 0) * 100) / 100;
+
+  const todayExpenseEntry = isCurrentMonth
+    ? month.dailyExpenses[todayKey]
+    : undefined;
+  const todayExpenseItems: ExpenseDetailItem[] =
+    todayExpenseEntry?.items && todayExpenseEntry.items.length > 0
+      ? todayExpenseEntry.items
+      : todayExpenseEntry && todayExpenseEntry.amount > 0
+      ? [
+          {
+            id: 'legacy-today',
+            amount: todayExpenseEntry.amount,
+            category: 'Diğer',
+            note: todayExpenseEntry.note,
+            cardId: todayExpenseEntry.cardId,
+            appliedCardId: todayExpenseEntry.appliedCardId,
+            appliedAmount: todayExpenseEntry.appliedAmount,
+          },
+        ]
+      : [];
+
+  const todayChargedSubs = isCurrentMonth
+    ? activeMonthSubscriptions.filter(
+        (sub) =>
+          sub.isActive &&
+          sub.isCharged !== false &&
+          Math.min(sub.billingDay, metrics.daysInMonth) === currentDay
+      )
+    : [];
+
+  const todayExpensesOnlyTotal =
+    Math.round(todayExpenseItems.reduce((s, it) => s + it.amount, 0) * 100) / 100;
+  const todaySubsTotal =
+    Math.round(todayChargedSubs.reduce((s, it) => s + it.amount, 0) * 100) / 100;
+  const todayTotalOutflow =
+    Math.round((todayExpensesOnlyTotal + todaySubsTotal) * 100) / 100;
+
+  const dailyBudgetBase = isCurrentMonth
+    ? spendable.dailyLimit
+    : metrics.referenceDailyLimit;
+  const todaySpendPct = isCurrentMonth
+    ? spendable.spentPct
+    : dailyBudgetBase > 0
+    ? Math.round((todayTotalOutflow / dailyBudgetBase) * 100)
+    : todayTotalOutflow > 0
+    ? 100
+    : 0;
+  const todayBarWidth = Math.min(100, Math.max(0, todaySpendPct));
+  const isOverDailyLimit = isCurrentMonth
+    ? spendable.isOverLimit
+    : dailyBudgetBase > 0 && todayTotalOutflow > dailyBudgetBase;
+
+  const plannedIncomeSum =
+    Math.round(
+      activeMonthIncomes
+        .filter((i) => i.isRecurring !== false)
+        .reduce((s, i) => s + i.amount, 0) * 100
+    ) / 100;
+  const pendingSubscriptionsSum =
+    Math.round(
+      activeMonthSubscriptions
+        .filter((s) => s.isActive !== false && s.isCharged === false)
+        .reduce((s, x) => s + x.amount, 0) * 100
+    ) / 100;
   const plannedInstallmentSum =
     Math.round(
       activeInstallmentsForMonth.reduce((s, ins) => s + ins.monthlyAmount, 0) * 100
     ) / 100;
-
-  const displayedIncome = isFutureMonth ? plannedIncomeSum : metrics.totalIncome;
-  const displayedSubscriptions = isFutureMonth
-    ? pendingSubscriptionsSum
-    : metrics.totalSubscriptions;
-  const displayedOutflowWithInstallments =
-    Math.round((displayedSubscriptions + plannedInstallmentSum) * 100) / 100;
-
   const projectedRemainingBudget =
     Math.round(
       (plannedIncomeSum - pendingSubscriptionsSum - plannedInstallmentSum) * 100
     ) / 100;
-
-  const totalSpentThisMonth = isFutureMonth
-    ? displayedOutflowWithInstallments
-    : Math.round((metrics.totalIncome - totalCashOnHand) * 100) / 100;
-
   const projectedDailyBudget =
     Math.round(
       (projectedRemainingBudget / Math.max(1, metrics.daysInMonth)) * 100
     ) / 100;
 
-  const todayKey = getTodayDateKey();
-  const isCurrentMonth = todayKey.startsWith(month.monthKey);
-  const currentDay = new Date().getDate();
-
-  if (isPastMonth && !monthHasData) {
-    return (
-      <ScrollView contentContainerStyle={sharedStyles.scrollContent}>
-        <View style={styles.emptyPastCard}>
-          <Ionicons name="folder-open-outline" size={28} color={COLORS.subtext} />
-          <Text style={styles.emptyPastTitle}>Veri yok</Text>
-          <Text style={styles.emptyPastSub}>
-            {formatMonthLabel(month.monthKey)} ayı için girilmiş kayıt bulunmuyor.
-          </Text>
-        </View>
-      </ScrollView>
-    );
-  }
-
-  const categoryTotals: Partial<Record<ExpenseCategoryType, number>> = {};
-  for (const [dateKey, entry] of Object.entries(month.dailyExpenses ?? {})) {
-    const list =
-      entry.items && entry.items.length > 0
-        ? entry.items
-        : entry.amount > 0
-        ? [{ id: dateKey, amount: entry.amount, category: 'Diğer' as const }]
-        : [];
-    for (const det of list) {
-      const cat = det.category ?? 'Diğer';
-      categoryTotals[cat] =
-        Math.round(((categoryTotals[cat] ?? 0) + det.amount) * 100) / 100;
-    }
-  }
-  const sortedCategories = Object.entries(categoryTotals).sort(
-    ([, a], [, b]) => b - a
-  );
-  const maxCategoryAmt = sortedCategories.length > 0 ? sortedCategories[0][1] : 1;
-
-  const isBudgetBelowThreshold =
-    !isFutureMonth && metrics.remainingBalance < LOW_BUDGET_THRESHOLD;
-
-  const handleExportCsvReport = async () => {
-    const lines: string[] = ['Tarih;Tur;Baslik;Tutar'];
-    for (const inc of month.incomes) {
-      if (inc.isConfirmed !== false) {
-        lines.push(
-          `${month.monthKey}-${pad2(inc.payDay)};Gelir;${inc.name};${inc.amount}`
-        );
-      }
-    }
-    for (const [dateKey, entry] of Object.entries(month.dailyExpenses ?? {})) {
-      const items =
-        entry.items && entry.items.length > 0
-          ? entry.items
-          : [
-              {
-                id: dateKey,
-                amount: entry.amount,
-                category: 'Diğer',
-                note: entry.note,
-              },
-            ];
-      for (const it of items) {
-        lines.push(
-          `${dateKey};Harcama (${it.category ?? 'Diğer'});${it.note ?? '-'};-${it.amount}`
-        );
-      }
-    }
-    for (const sub of month.subscriptions) {
-      if (sub.isActive && sub.isCharged !== false) {
-        lines.push(
-          `${month.monthKey}-${pad2(sub.billingDay)};Abonelik;${sub.name};-${sub.amount}`
-        );
-      }
-    }
-    const headerSummary = `${formatMonthLabel(
-      month.monthKey
-    )} Raporu — Elde Kalan: ${formatTRY(
-      totalCashOnHand
-    )} | Toplam Harcanan: ${formatTRY(totalSpentThisMonth)}\n\n`;
-
-    try {
-      await Share.share({
-        message: headerSummary + lines.join('\n'),
-        title: `${formatMonthLabel(month.monthKey)} Bütçe Raporu`,
-      });
-    } catch {
-      // Paylaşım iptal edilirse sessiz geç
-    }
-  };
-
-  const [modalVisible, setModalVisible] = useState(false);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [nameInput, setNameInput] = useState('');
-  const [amountInput, setAmountInput] = useState('');
-  const [payDayInput, setPayDayInput] = useState('1');
-  const [isRecurring, setIsRecurring] = useState(true);
-  const [isConfirmed, setIsConfirmed] = useState(true);
-  const [applyToCard, setApplyToCard] = useState(false);
-  const [selectedCardId, setSelectedCardId] = useState<string | undefined>(undefined);
-  const [error, setError] = useState('');
-
-  const getDefaultOneTimeDay = () => {
-    if (isCurrentMonth) return String(currentDay);
-    return '1';
-  };
-
-  const openAddModal = () => {
-    setEditingId(null);
-    setNameInput('');
-    setAmountInput('');
-    setIsRecurring(true);
-    setIsConfirmed(!isFutureMonth);
-    setPayDayInput('1');
-    const defaultCard = bankCards[0]?.id;
-    setSelectedCardId(defaultCard);
-    setApplyToCard(!isFutureMonth && Boolean(defaultCard));
-    setError('');
-    setModalVisible(true);
-  };
-
-  const openEditModal = (item: IncomeItem) => {
-    setEditingId(item.id);
-    setNameInput(item.name);
-    setAmountInput(item.amount > 0 ? String(item.amount) : '');
-    setIsRecurring(item.isRecurring !== false);
-    setIsConfirmed(item.isConfirmed !== false);
-    setPayDayInput(String(item.payDay));
-
-    const existingCardValid =
-      item.appliedCardId && bankCards.some((c) => c.id === item.appliedCardId)
-        ? item.appliedCardId
-        : item.cardId && bankCards.some((c) => c.id === item.cardId)
-        ? item.cardId
-        : bankCards[0]?.id;
-
-    setSelectedCardId(existingCardValid);
-    setApplyToCard(Boolean(item.appliedCardId && existingCardValid));
-    setError('');
-    setModalVisible(true);
-  };
-
-  const handleToggleRecurring = (recurring: boolean) => {
-    setIsRecurring(recurring);
-    if (!editingId) {
-      setPayDayInput(recurring ? '1' : getDefaultOneTimeDay());
-      if (!recurring) {
-        setIsConfirmed(true);
-      }
-    }
-  };
-
-  const handleSave = () => {
-    const trimmed = nameInput.trim();
-    const amount = parseAmount(amountInput);
-    const payDay = parseDayOfMonth(payDayInput);
-    const maxDay = getDaysInMonth(month.monthKey);
-
-    if (!trimmed) {
-      setError('Lütfen gelir adını yazın (örn. Harçlık, KYK, Ek Gelir).');
-      return;
-    }
-    if (amount === null || amount <= 0) {
-      setError('Geçerli ve sıfırdan büyük bir tutar girin.');
-      return;
-    }
-    if (payDay === null || (!isRecurring && payDay > maxDay)) {
-      setError(
-        isRecurring
-          ? 'Yatış günü 1 ile 31 arasında bir tam sayı olmalı.'
-          : `Bu ay için 1 ile ${maxDay} arasında bir gün girin.`
-      );
-      return;
-    }
-    if (applyToCard && isConfirmed && !selectedCardId) {
-      setError('Bakiyesine eklenecek banka kartını seçin.');
-      return;
-    }
-
-    onSaveIncome({
-      id: editingId ?? undefined,
-      name: trimmed,
-      amount,
-      payDay,
-      isRecurring,
-      isConfirmed: isRecurring ? isConfirmed : true,
-      cardId: selectedCardId,
-      applyToCard: applyToCard && Boolean(selectedCardId),
-    });
-    setModalVisible(false);
-  };
-
-  const handleDelete = (item: IncomeItem) => {
-    const warning = item.appliedCardId
-      ? `"${item.name}" geliri silinecek ve banka kartına eklenen ${formatTRY(
-          item.appliedAmount || item.amount
-        )} tutarı kart bakiyesinden geri düşülecek.`
-      : `"${item.name}" kalemini bu aydan silmek istiyor musun?`;
-
-    confirmAction('Geliri Sil', warning, () => onDeleteIncome(item.id));
-  };
-
-  const getCardName = (cardId?: string) => {
-    if (!cardId) return null;
-    return cards.find((c) => c.id === cardId)?.name ?? null;
-  };
-
-  const sortedIncomes = [...month.incomes].sort((a, b) => a.payDay - b.payDay);
   const dueIncomes = isCurrentMonth
-    ? sortedIncomes.filter(
+    ? activeMonthIncomes.filter(
         (item) =>
           item.isRecurring !== false &&
           item.isConfirmed === false &&
@@ -422,700 +319,1245 @@ export default function OverviewTab({
       )
     : [];
 
-  const monthlyIncomeDailyAmount = isFutureMonth
-    ? (plannedIncomeSum - pendingSubscriptionsSum - plannedInstallmentSum) /
-      metrics.daysInMonth
-    : (metrics.totalIncome - metrics.totalSubscriptions) / metrics.daysInMonth;
+  const dueSubs = isCurrentMonth
+    ? activeMonthSubscriptions.filter(
+        (s) =>
+          s.isActive &&
+          s.isCharged === false &&
+          Math.min(s.billingDay, metrics.daysInMonth) <= currentDay
+      )
+    : [];
 
-  const remainingBalanceDailyAmount = isFutureMonth
-    ? projectedDailyBudget
-    : metrics.monthRelation === 'current'
-    ? metrics.remainingBalance / Math.max(1, metrics.remainingDays)
-    : metrics.monthRelation === 'future'
-    ? metrics.remainingBalance / metrics.daysInMonth
-    : metrics.remainingBalance;
+  const upcomingPayments = useMemo(
+    () =>
+      isCurrentMonth
+        ? collectScheduledPayments(
+            appState,
+            todayKey,
+            addDaysToDateKey(todayKey, 7),
+            todayKey
+          )
+        : [],
+    [appState, isCurrentMonth, todayKey]
+  );
+  const upcomingTotal =
+    Math.round(upcomingPayments.reduce((s, x) => s + x.amount, 0) * 100) / 100;
 
-  const recentFeed: RecentFeedItem[] = [];
-  let seq = 0;
+  const effectiveThreshold =
+    typeof lowBalanceThreshold === 'number' && Number.isFinite(lowBalanceThreshold)
+      ? lowBalanceThreshold
+      : DEFAULT_LOW_BUDGET_THRESHOLD;
+  const isBudgetBelowThreshold =
+    !isFutureMonth && totalCashOnHand < effectiveThreshold;
 
-  for (const inc of month.incomes) {
-    if (inc.isConfirmed !== false && inc.amount > 0) {
-      const dayDate = `${month.monthKey}-${pad2(
-        Math.min(inc.payDay, metrics.daysInMonth)
-      )}`;
-      recentFeed.push({
-        id: `inc-${inc.id}`,
-        kind: 'income',
-        title: inc.name,
-        subtitle: `Gelir • Ayın ${Math.min(inc.payDay, metrics.daysInMonth)}. günü`,
-        amount: inc.amount,
-        isPositive: true,
-        timestampMs: parseTs(inc.confirmedAt, `${dayDate}T12:00:00`),
-        orderTieBreaker: seq++,
-      });
-    }
-  }
+  const [detailSheetType, setDetailSheetType] = useState<'income' | 'expense' | null>(
+    null
+  );
+  const [upcomingSheetVisible, setUpcomingSheetVisible] = useState(false);
 
-  for (const [dateKey, entry] of Object.entries(month.dailyExpenses ?? {})) {
-    const detailList =
-      entry.items && entry.items.length > 0
-        ? entry.items
-        : entry.amount > 0
-        ? [
-            {
-              id: `legacy-${dateKey}`,
-              amount: entry.amount,
-              category: 'Diğer' as const,
-              note: entry.note,
-              createdAt: `${dateKey}T12:00:00`,
-            },
-          ]
-        : [];
-    for (const det of detailList) {
-      if (det.amount <= 0) continue;
-      const catLabel = det.category ? `${det.category}` : 'Gider';
-      const displayTitle = det.note ? `${catLabel} • ${det.note}` : catLabel;
-      recentFeed.push({
-        id: `exp-${dateKey}-${det.id}`,
-        kind: 'expense',
-        title: displayTitle,
-        subtitle: `${catLabel} • ${dateKey}`,
-        amount: det.amount,
-        isPositive: false,
-        timestampMs: parseTs(det.createdAt, `${dateKey}T12:00:00`),
-        orderTieBreaker: seq++,
-      });
-    }
-  }
+  const [expModalVisible, setExpModalVisible] = useState(false);
+  const [expEditingId, setExpEditingId] = useState<string | null>(null);
+  const [expDateKey, setExpDateKey] = useState<string>(todayKey);
+  const [expDatePickerOpen, setExpDatePickerOpen] = useState(false);
+  const [expAmount, setExpAmount] = useState('');
+  const [expCategory, setExpCategory] = useState<ExpenseCategoryType>('Yemek');
+  const [expNote, setExpNote] = useState('');
+  const [expSourceType, setExpSourceType] =
+    useState<ExpenseChargeSourceType>('debit');
+  const [expDeduct, setExpDeduct] = useState(false);
+  const [expCardId, setExpCardId] = useState<string | undefined>(undefined);
+  const [expError, setExpError] = useState('');
 
-  for (const sub of month.subscriptions) {
-    if (sub.isActive && sub.isCharged !== false && sub.amount > 0) {
-      const dueDate = `${month.monthKey}-${pad2(
-        Math.min(sub.billingDay, metrics.daysInMonth)
-      )}`;
-      const isLatePaid = sub.paymentTiming === 'paid_now';
-      recentFeed.push({
-        id: `sub-${sub.id}`,
-        kind: 'subscription',
-        title: sub.name,
-        subtitle: isLatePaid
-          ? `Abonelik (Yeni Ödendi • Günü: ${sub.billingDay})`
-          : `Abonelik • Ayın ${Math.min(sub.billingDay, metrics.daysInMonth)}. günü`,
-        amount: sub.amount,
-        isPositive: false,
-        timestampMs: isLatePaid
-          ? Math.max(Date.now(), parseTs(sub.chargedAt, `${dueDate}T12:00:00`))
-          : parseTs(sub.chargedAt, `${dueDate}T12:00:00`),
-        orderTieBreaker: seq++,
-      });
-    }
-  }
+  const [incModalVisible, setIncModalVisible] = useState(false);
+  const [incDateKey, setIncDateKey] = useState<string>(todayKey);
+  const [incDatePickerOpen, setIncDatePickerOpen] = useState(false);
+  const [incName, setIncName] = useState('');
+  const [incAmount, setIncAmount] = useState('');
+  const [incDuration, setIncDuration] = useState('');
+  const [incIsRecurring, setIncIsRecurring] = useState(false);
+  const [incApplyToCard, setIncApplyToCard] = useState(false);
+  const [incCardId, setIncCardId] = useState<string | undefined>(undefined);
+  const [incError, setIncError] = useState('');
 
-  for (const card of cards) {
-    if (card.kind !== 'credit') continue;
-    for (const ins of card.installments ?? []) {
-      if (ins.isCurrentMonthCharged && ins.monthlyAmount > 0) {
-        const dueDate = `${month.monthKey}-${pad2(
-          Math.min(ins.billingDay, metrics.daysInMonth)
-        )}`;
-        recentFeed.push({
-          id: `inst-${card.id}-${ins.id}`,
-          kind: 'installment',
-          title: `${ins.title} (${card.name})`,
-          subtitle: `Kredi Kartı Taksiti • Kalan ${ins.remainingCount}/${ins.installmentCount}`,
-          amount: ins.monthlyAmount,
-          isPositive: false,
-          timestampMs: parseTs(ins.chargedAt, `${dueDate}T12:00:00`),
-          orderTieBreaker: seq++,
-        });
+  const defaultActionDate = isCurrentMonth ? todayKey : `${month.monthKey}-01`;
+
+  const openQuickExpenseModal = (editItem?: ExpenseDetailItem, dateOverride?: string) => {
+    const targetDate = dateOverride ?? defaultActionDate;
+    setExpDateKey(targetDate);
+    setExpDatePickerOpen(false);
+    setExpError('');
+
+    if (editItem) {
+      setExpEditingId(editItem.id);
+      setExpAmount(editItem.amount > 0 ? String(editItem.amount) : '');
+      setExpCategory(editItem.category ?? 'Diğer');
+      setExpNote(editItem.note ?? '');
+      const candId = editItem.appliedCardId ?? editItem.cardId;
+      const matchedCredit = creditCards.find((c) => c.id === candId);
+      const matchedBank = bankCards.find((c) => c.id === candId);
+      if (matchedCredit) {
+        setExpSourceType('credit');
+        setExpCardId(matchedCredit.id);
+        setExpDeduct(Boolean(editItem.appliedCardId));
+      } else if (matchedBank) {
+        setExpSourceType('debit');
+        setExpCardId(matchedBank.id);
+        setExpDeduct(Boolean(editItem.appliedCardId));
+      } else {
+        setExpSourceType('debit');
+        setExpCardId(bankCards[0]?.id ?? creditCards[0]?.id);
+        setExpDeduct(false);
+      }
+    } else {
+      setExpEditingId(null);
+      setExpAmount('');
+      setExpCategory('Yemek');
+      setExpNote('');
+      const prefCard =
+        lastUsedExpenseCardId &&
+        cards.find((c) => c.id === lastUsedExpenseCardId);
+      if (prefCard) {
+        const nextSrc: ExpenseChargeSourceType =
+          prefCard.kind === 'credit' ? 'credit' : 'debit';
+        setExpSourceType(lastUsedExpenseSourceType ?? nextSrc);
+        setExpCardId(prefCard.id);
+        setExpDeduct(shouldDefaultDeductForDate(targetDate, true));
+      } else if (bankCards.length > 0) {
+        setExpSourceType('debit');
+        setExpCardId(bankCards[0].id);
+        setExpDeduct(shouldDefaultDeductForDate(targetDate, true));
+      } else if (creditCards.length > 0) {
+        setExpSourceType('credit');
+        setExpCardId(creditCards[0].id);
+        setExpDeduct(shouldDefaultDeductForDate(targetDate, true));
+      } else {
+        setExpSourceType('debit');
+        setExpCardId(undefined);
+        setExpDeduct(false);
       }
     }
-  }
+    setExpModalVisible(true);
+  };
 
-  recentFeed.sort((a, b) => {
-    if (b.timestampMs !== a.timestampMs) return b.timestampMs - a.timestampMs;
-    return b.orderTieBreaker - a.orderTieBreaker;
-  });
+  const handleSelectQuickExpDate = (dateKey: string) => {
+    setExpDateKey(dateKey);
+    setExpDatePickerOpen(false);
+    if (!expEditingId) {
+      setExpDeduct(shouldDefaultDeductForDate(dateKey, hasAnyChargeSource));
+    }
+  };
 
-  const upcomingPayments: UpcomingPaymentItem[] = [];
-  if (isCurrentMonth) {
-    for (const sub of month.subscriptions) {
-      if (sub.isActive && sub.isCharged === false) {
-        const dueDay = Math.min(sub.billingDay, metrics.daysInMonth);
-        const diff = dueDay - currentDay;
-        if (diff >= 0 && diff <= 7) {
-          upcomingPayments.push({
-            id: `up-sub-${sub.id}`,
-            title: sub.name,
-            kindLabel: 'Abonelik',
-            dueDay,
-            daysLeft: diff,
-            amount: sub.amount,
-          });
+  const handleSelectQuickExpSource = (nextType: ExpenseChargeSourceType) => {
+    setExpSourceType(nextType);
+    if (nextType === 'debit') {
+      if (!bankCards.some((c) => c.id === expCardId)) {
+        setExpCardId(bankCards[0]?.id);
+      }
+    } else {
+      if (!creditCards.some((c) => c.id === expCardId)) {
+        setExpCardId(creditCards[0]?.id);
+      }
+    }
+  };
+
+  const handleSaveQuickExpense = () => {
+    const parsed = parseAmount(expAmount);
+    if (parsed === null || parsed <= 0) {
+      setExpError('Geçerli bir tutar girin.');
+      return;
+    }
+    if (expDeduct && !expCardId) {
+      setExpError(expSourceType === 'credit' ? 'Kredi kartı seçin.' : 'Banka kartı seçin.');
+      return;
+    }
+    const isDebit = expDeduct && expSourceType === 'debit';
+    const isCredit = expDeduct && expSourceType === 'credit';
+
+    if (isDebit && expCardId) {
+      const card = bankCards.find((c) => c.id === expCardId);
+      if (card && parsed > card.balance) {
+        setExpError(`${card.name} bakiyesi yetersiz (${formatTRY(card.balance)}).`);
+        return;
+      }
+    }
+    if (isCredit && expCardId) {
+      const card = creditCards.find((c) => c.id === expCardId);
+      const avail = card ? getCreditAvailableLimit(card) : 0;
+      if (card && parsed > avail) {
+        setExpError(`${card.name} kalan limiti yetersiz (${formatTRY(avail)}).`);
+        return;
+      }
+    }
+
+    onSaveDailyExpense({
+      dateKey: expDateKey,
+      itemId: expEditingId ?? undefined,
+      amount: parsed,
+      category: expCategory,
+      note: expNote.trim() || undefined,
+      cardId: expCardId,
+      sourceType: expSourceType,
+      deductFromCard: isDebit,
+      deductFromCredit: isCredit,
+    });
+    setExpModalVisible(false);
+  };
+
+  const openQuickIncomeModal = () => {
+    const defaultCard = bankCards[0]?.id;
+    setIncDateKey(defaultActionDate);
+    setIncDatePickerOpen(false);
+    setIncName('');
+    setIncAmount('');
+    setIncDuration('');
+    setIncIsRecurring(false);
+    setIncCardId(defaultCard);
+    setIncApplyToCard(!isFutureMonth && Boolean(defaultCard));
+    setIncError('');
+    setIncModalVisible(true);
+  };
+
+  const handleSaveQuickIncome = () => {
+    const parsed = parseAmount(incAmount);
+    const trimmed = incName.trim() || (incIsRecurring ? 'Düzenli Gelir' : 'Ek Gelir');
+    const dayNum = Number(incDateKey.split('-')[2]) || 1;
+    const parsedDuration = incDuration.trim()
+      ? Math.max(0, Math.floor(Number(incDuration.replace(',', '.')) || 0))
+      : undefined;
+    const durationMonths =
+      parsedDuration && parsedDuration > 0 ? parsedDuration : undefined;
+
+    if (parsed === null || parsed <= 0) {
+      setIncError('Geçerli bir tutar girin.');
+      return;
+    }
+    if (incApplyToCard && !incCardId) {
+      setIncError('Banka kartı seçin.');
+      return;
+    }
+
+    onSaveIncome({
+      name: trimmed,
+      amount: parsed,
+      payDay: dayNum,
+      durationMonths: incIsRecurring ? durationMonths : undefined,
+      isRecurring: incIsRecurring,
+      isConfirmed: !isFutureMonth,
+      cardId: incCardId,
+      applyToCard: incApplyToCard && Boolean(incCardId),
+    });
+    setIncModalVisible(false);
+  };
+
+  const getCardName = (cardId?: string) => {
+    if (!cardId) return null;
+    return cards.find((c) => c.id === cardId)?.name ?? null;
+  };
+
+  const categoryTotals = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const entry of Object.values(month.dailyExpenses ?? {})) {
+      if (Array.isArray(entry.items) && entry.items.length > 0) {
+        for (const it of entry.items) {
+          const cat = it.category ?? 'Diğer';
+          map[cat] = (map[cat] ?? 0) + it.amount;
         }
+      } else if (entry?.amount > 0) {
+        map['Diğer'] = (map['Diğer'] ?? 0) + entry.amount;
       }
     }
+    return Object.entries(map)
+      .map(([category, total]) => ({
+        category,
+        total: Math.round(total * 100) / 100,
+      }))
+      .sort((a, b) => b.total - a.total);
+  }, [month.dailyExpenses]);
 
-    for (const card of cards) {
-      if (card.kind !== 'credit') continue;
-      for (const ins of card.installments ?? []) {
-        if (ins.remainingCount > 0) {
-          const dueDay = Math.min(ins.billingDay, metrics.daysInMonth);
-          const diff = dueDay - currentDay;
-          if (diff >= 0 && diff <= 7) {
-            upcomingPayments.push({
-              id: `up-inst-${card.id}-${ins.id}`,
-              title: `${ins.title} (${card.name})`,
-              kindLabel: 'Taksit',
-              dueDay,
-              daysLeft: diff,
-              amount: ins.monthlyAmount,
-            });
-          }
-        }
-      }
-    }
+  const heroAmountParts = splitCurrencyParts(
+    isFutureMonth ? projectedRemainingBudget : totalCashOnHand
+  );
+
+  const isExpDateOlder = Boolean(
+    latestBalanceDateKey && expDateKey < latestBalanceDateKey && !expEditingId
+  );
+
+  if (isPastMonth && !hasAnyMonthData(month)) {
+    return (
+      <ScrollView
+        contentContainerStyle={sharedStyles.scrollContent}
+        showsVerticalScrollIndicator={false}
+      >
+        <View style={styles.emptyCard}>
+          <Ionicons name="folder-open-outline" size={26} color={COLORS.subtext} />
+          <Text style={styles.emptyTitle}>Kayıt Yok</Text>
+          <Text style={styles.emptySub}>{formatMonthLabel(month.monthKey)}</Text>
+        </View>
+      </ScrollView>
+    );
   }
-
-  upcomingPayments.sort((a, b) => a.daysLeft - b.daysLeft);
 
   return (
-    <ScrollView contentContainerStyle={sharedStyles.scrollContent}>
-      {isFutureMonth ? (
-        <View style={styles.futurePlanBanner}>
-          <Ionicons name="telescope-outline" size={18} color={COLORS.primary} />
-          <View style={{ flex: 1 }}>
-            <Text style={styles.futurePlanTitle}>
-              Gelecek Ay Planı — {formatMonthLabel(month.monthKey)}
+    <ScrollView
+      style={styles.pageScroll}
+      contentContainerStyle={styles.pageContent}
+      showsVerticalScrollIndicator={false}
+    >
+      {/* Seamless Liquid Glass Fade Hero */}
+      <View style={styles.heroWrap}>
+        <LiquidBackdrop variant="hero" />
+        <View style={styles.heroInner}>
+          <View style={styles.heroCenterBlock}>
+            <Text style={styles.heroLabel} numberOfLines={1}>
+              {isFutureMonth ? 'Öngörülen Net Bakiye' : 'Güncel Kalan Para'}
             </Text>
-            <Text style={styles.futurePlanSub}>
-              Planlanan Gelir: {formatTRY(plannedIncomeSum)} • Çekilecek Abonelik: -
-              {formatTRY(pendingSubscriptionsSum)} • Taksit: -
-              {formatTRY(plannedInstallmentSum)} → Öngörülen Günlük Pay:{' '}
-              {formatTRY(projectedDailyBudget)}
-            </Text>
-          </View>
-        </View>
-      ) : null}
-
-      {isBudgetBelowThreshold ? (
-        <View style={styles.lowBudgetAlert}>
-          <Ionicons name="alert-circle-outline" size={18} color={COLORS.amber} />
-          <View style={{ flex: 1 }}>
-            <Text style={styles.lowBudgetTitle}>Bütçe Azalma Uyarısı (4.000 ₺ Altı)</Text>
-            <Text style={styles.lowBudgetSub}>
-              Kalan bütçen {formatTRY(metrics.remainingBalance)} seviyesine indi. Harcamalarını dikkatli planlayabilirsin.
-            </Text>
-          </View>
-        </View>
-      ) : null}
-
-      {history.length > 0 ? (
-        <View style={styles.undoBar}>
-          <View style={{ flex: 1, paddingRight: 8 }}>
-            <Text style={styles.undoLabel}>Son İşlem: {history[0].label}</Text>
-            <Text style={styles.undoSub}>İstersen bir adım önceki duruma dönebilirsin.</Text>
-          </View>
-          <Pressable style={styles.undoBtn} onPress={onUndoLastAction}>
-            <Ionicons name="arrow-undo" size={14} color="#FFFFFF" />
-            <Text style={styles.undoBtnText}>Geri Al</Text>
-          </Pressable>
-        </View>
-      ) : null}
-
-      {dueIncomes.length > 0 ? (
-        <View style={styles.dueAlertCard}>
-          <View style={styles.dueHeader}>
-            <Ionicons name="notifications-outline" size={18} color={COLORS.amber} />
-            <Text style={styles.dueTitle}>Yatış Günü Gelen Düzenli Gelirler</Text>
-          </View>
-          <Text style={styles.dueSub}>
-            Günü gelen gelirlerin hesabına yatıp yatmadığını onaylayabilirsin.
-          </Text>
-
-          {dueIncomes.map((item) => {
-            const dayNum = Math.min(item.payDay, metrics.daysInMonth);
-            return (
-              <View key={item.id} style={styles.dueRow}>
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.dueItemName}>
-                    {item.name} ({formatTRY(item.amount)})
+            <View style={styles.heroAmountSplitRow}>
+              {privacyMode ? (
+                <Text style={styles.heroAmount} numberOfLines={1}>
+                  •••••• ₺
+                </Text>
+              ) : (
+                <>
+                  <Text
+                    style={styles.heroAmount}
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.68}
+                  >
+                    {heroAmountParts.intPart}
                   </Text>
-                  <Text style={styles.dueItemDay}>
-                    Ayın {dayNum}. günü {dayNum === currentDay ? '(Bugün)' : '(Günü geçti)'}
+                  <Text style={styles.heroAmountDec}>{heroAmountParts.decPart}</Text>
+                </>
+              )}
+            </View>
+
+            <Pressable
+              style={({ pressed }) => [
+                styles.limitPill,
+                pressed && { opacity: 0.85, transform: [{ scale: 0.97 }] },
+              ]}
+              onPress={() => onNavigateTab('cards')}
+              accessibilityRole="button"
+              accessibilityLabel="Kalan limit ve kart detaylarına git"
+            >
+              <Ionicons name="card-outline" size={13} color={COLORS.heroSubtext} />
+              <Text style={styles.limitPillLabel} numberOfLines={1}>
+                Kalan Limit{' '}
+                <Text style={styles.limitPillVal}>
+                  {fmt(totalRemainingCreditLimit)}
+                </Text>
+              </Text>
+              {totalCreditDebt > 0 ? (
+                <>
+                  <View style={styles.limitPillDot} />
+                  <Text style={styles.limitPillSub} numberOfLines={1}>
+                    Borç {fmt(totalCreditDebt)}
+                  </Text>
+                </>
+              ) : null}
+              <Ionicons name="chevron-forward" size={13} color={COLORS.heroMuted} />
+            </Pressable>
+          </View>
+
+          <View style={styles.dailyBox}>
+            <View style={styles.dailyHeaderRow}>
+              <Text style={styles.dailyTitle} numberOfLines={1}>
+                {isFutureMonth ? 'Öngörülen Günlük Pay' : 'Günlük Harcayabileceğin'}
+              </Text>
+              <Text style={styles.dailyHeroAmount} numberOfLines={1}>
+                {fmt(isFutureMonth ? projectedDailyBudget : dailyBudgetBase)}
+              </Text>
+            </View>
+
+            {isCurrentMonth ? (
+              <>
+                <View style={styles.ratioTrack}>
+                  <View
+                    style={[
+                      styles.ratioFill,
+                      {
+                        width: `${todayBarWidth}%`,
+                        backgroundColor: isOverDailyLimit
+                          ? '#F87171'
+                          : todaySpendPct >= 75
+                          ? '#FBBF24'
+                          : '#34D399',
+                      },
+                    ]}
+                  />
+                </View>
+                <View style={styles.ratioMetaRow}>
+                  <Text style={styles.ratioMetaText} numberOfLines={1}>
+                    Bugün {fmt(todayTotalOutflow)} / {fmt(dailyBudgetBase)}
+                  </Text>
+                  <Text
+                    style={[
+                      styles.ratioPctText,
+                      {
+                        color: isOverDailyLimit
+                          ? COLORS.heroNegative
+                          : COLORS.heroPositive,
+                      },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    %{todaySpendPct}
                   </Text>
                 </View>
+              </>
+            ) : null}
+          </View>
+
+          {isCurrentMonth ? (
+            <Pressable style={styles.targetFooterRow} onPress={onOpenSettings}>
+              <Text style={styles.targetFooterText} numberOfLines={1}>
+                Hedef: {targetDaySummary.targetDay}. gün ({targetDaySummary.daysRemaining}{' '}
+                gün) · Kesin Ödeme: -{fmt(targetDaySummary.committed)}
+              </Text>
+              <Ionicons name="create-outline" size={14} color={COLORS.heroMuted} />
+            </Pressable>
+          ) : null}
+        </View>
+      </View>
+
+      <View style={styles.bodyContainer}>
+        {isBudgetBelowThreshold ? (
+          <Pressable style={styles.lowBudgetStrip} onPress={onOpenSettings}>
+            <Ionicons name="alert-circle" size={16} color={COLORS.red} />
+            <Text style={styles.lowBudgetStripText} numberOfLines={1}>
+              Banka bakiyesi {formatTRY(effectiveThreshold)} alt sınırının altında
+            </Text>
+            <Ionicons name="settings-outline" size={14} color={COLORS.red} />
+          </Pressable>
+        ) : null}
+
+        {dueIncomes.length > 0 || dueSubs.length > 0 ? (
+          <View style={styles.dueStripCard}>
+            {dueIncomes.map((inc) => (
+              <View key={inc.id} style={styles.dueStripRow}>
+                <Text style={[styles.dueStripText, styles.flexShrink1]} numberOfLines={1}>
+                  Gelir bekliyor: {inc.name} ({formatTRY(inc.amount)})
+                </Text>
                 <Pressable
-                  style={styles.confirmBtn}
-                  onPress={() => onToggleIncomeConfirmed(item.id)}
+                  style={styles.dueApproveBtn}
+                  onPress={() => onToggleIncomeConfirmed(inc.id)}
                 >
-                  <Ionicons name="checkmark" size={14} color="#FFFFFF" />
-                  <Text style={styles.confirmBtnText}>Yattı, Onayla</Text>
+                  <Text style={styles.dueApproveText}>Yattı</Text>
                 </Pressable>
               </View>
-            );
-          })}
-        </View>
-      ) : null}
-
-      <View style={styles.heroCard}>
-        <View style={styles.topBalanceHeader}>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.heroLabel}>
-              {isFutureMonth
-                ? 'Öngörülen Ay Planı Bakiyesi'
-                : 'Şu An Elde Kalan Tüm Para'}
-            </Text>
-            <Text style={styles.heroAmount}>
-              {isFutureMonth
-                ? formatTRY(projectedRemainingBudget)
-                : formatTRY(totalCashOnHand)}
-            </Text>
-          </View>
-          <Pressable style={styles.exportBtn} onPress={handleExportCsvReport}>
-            <Ionicons name="share-outline" size={14} color="#FFFFFF" />
-            <Text style={styles.exportBtnText}>CSV / Rapor</Text>
-          </Pressable>
-        </View>
-
-        <View style={styles.creditSummaryBox}>
-          <Text style={styles.creditSummaryTitle}>Kredi Kartı Limit & Borç Durumu</Text>
-          <View style={styles.creditMiniRow}>
-            <View style={styles.creditMiniStat}>
-              <Text style={styles.creditMiniLabel}>Toplam Limit</Text>
-              <Text style={styles.creditMiniVal}>{formatTRY(totalCreditLimit)}</Text>
-            </View>
-            <View style={styles.creditMiniStat}>
-              <Text style={styles.creditMiniLabel}>Güncel Borç</Text>
-              <Text style={[styles.creditMiniVal, { color: '#FCA5A5' }]}>
-                {formatTRY(totalCreditDebt)}
-              </Text>
-            </View>
-            <View style={styles.creditMiniStat}>
-              <Text style={styles.creditMiniLabel}>Kalan Limit</Text>
-              <Text style={[styles.creditMiniVal, { color: '#86EFAC' }]}>
-                {formatTRY(totalRemainingCreditLimit)}
-              </Text>
-            </View>
-          </View>
-        </View>
-
-        <View style={styles.twoStageBox}>
-          <View style={styles.stageRow}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.stageTitle}>1. Aşama: Aylık Gelire Göre Günlük</Text>
-              <Text style={styles.stageSub}>
-                {isFutureMonth
-                  ? `(Planlanan Gelir - Çekilecek Abonelik - Taksit) ÷ ${metrics.daysInMonth} gün`
-                  : `(Onaylı Gelir - Çekilen Abonelik) ÷ ${metrics.daysInMonth} gün`}
-              </Text>
-            </View>
-            <Text style={styles.stageValue}>{formatTRY(monthlyIncomeDailyAmount)}</Text>
-          </View>
-
-          <View style={[styles.stageRow, styles.stageDivider]}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.stageTitle}>2. Aşama: Kalan Paraya Göre Günlük</Text>
-              <Text style={styles.stageSub}>
-                Kalan net bakiye ÷ {metrics.remainingDays || metrics.daysInMonth} kalan gün
-              </Text>
-            </View>
-            <Text
-              style={[
-                styles.stageValue,
-                { color: remainingBalanceDailyAmount >= 0 ? '#86EFAC' : '#FCA5A5' },
-              ]}
-            >
-              {formatTRY(remainingBalanceDailyAmount)}
-            </Text>
-          </View>
-        </View>
-
-        <View style={styles.heroGrid}>
-          <View style={styles.heroStat}>
-            <Text style={styles.heroStatLabel}>
-              {isFutureMonth ? 'Planlanan Gelir' : 'Onaylı Gelir'}
-            </Text>
-            <Text style={styles.heroStatValue}>{formatTRY(displayedIncome)}</Text>
-          </View>
-          <View style={styles.heroStat}>
-            <Text style={styles.heroStatLabel}>
-              {isFutureMonth ? 'Çekilecek Abonelik' : 'Çekilen Abonelik'}
-            </Text>
-            <Text style={styles.heroStatValue}>-{formatTRY(displayedSubscriptions)}</Text>
-          </View>
-          <View style={styles.heroStat}>
-            <Text style={styles.heroStatLabel}>
-              {isFutureMonth ? 'Planlanan Çıkış' : 'Toplam Harcanan'}
-            </Text>
-            <Text style={styles.heroStatValue}>-{formatTRY(totalSpentThisMonth)}</Text>
-          </View>
-        </View>
-      </View>
-
-      <View style={sharedStyles.card}>
-        <Text style={[sharedStyles.sectionTitle, { marginBottom: 4 }]}>
-          Kategori Bazlı Harcama Analizi
-        </Text>
-        <Text style={[sharedStyles.rowSub, { marginBottom: 10 }]}>
-          Günlük harcamaların türlere göre aylık dağılımı.
-        </Text>
-
-        {sortedCategories.length === 0 ? (
-          <Text style={sharedStyles.emptyText}>
-            Bu ay henüz kategorize edilmiş günlük harcama kaydı bulunmuyor.
-          </Text>
-        ) : (
-          sortedCategories.map(([cat, amt]) => {
-            const pct = Math.max(6, Math.round((amt / maxCategoryAmt) * 100));
-            return (
-              <View key={cat} style={styles.catBarBlock}>
-                <View style={styles.catBarTop}>
-                  <Text style={styles.catBarName}>{cat}</Text>
-                  <Text style={styles.catBarAmount}>{formatTRY(amt)}</Text>
-                </View>
-                <View style={styles.catBarTrack}>
-                  <View style={[styles.catBarFill, { width: `${pct}%` }]} />
-                </View>
-              </View>
-            );
-          })
-        )}
-      </View>
-
-      <View style={sharedStyles.card}>
-        <Text style={[sharedStyles.sectionTitle, { marginBottom: 4 }]}>
-          Son İşlemler (Gelir / Gider)
-        </Text>
-        <Text style={[sharedStyles.rowSub, { marginBottom: 8 }]}>
-          En son ödenen veya işlenen işlemler en üstte listelenir.
-        </Text>
-
-        {recentFeed.length === 0 ? (
-          <Text style={sharedStyles.emptyText}>
-            Bu ay için henüz işlenmiş gelir veya gider hareketi yok.
-          </Text>
-        ) : (
-          recentFeed.map((act) => (
-            <View key={act.id} style={styles.feedRow}>
-              <View style={{ flex: 1, paddingRight: 8 }}>
-                <Text style={sharedStyles.rowTitle}>{act.title}</Text>
-                <Text style={sharedStyles.rowSub}>{act.subtitle}</Text>
-              </View>
-              <Text
-                style={[
-                  styles.feedAmount,
-                  { color: act.isPositive ? COLORS.green : COLORS.red },
-                ]}
-              >
-                {act.isPositive ? `+${formatTRY(act.amount)}` : `-${formatTRY(act.amount)}`}
-              </Text>
-            </View>
-          ))
-        )}
-
-        {upcomingPayments.length > 0 ? (
-          <View style={styles.upcomingBlock}>
-            <Text style={styles.upcomingHeaderText}>
-              1 Hafta İçinde Yaklaşan Ödemeler
-            </Text>
-            {upcomingPayments.map((up) => (
-              <View key={up.id} style={styles.upcomingRow}>
-                <View style={{ flex: 1, paddingRight: 8 }}>
-                  <View style={styles.titleBadgeRow}>
-                    <Text style={sharedStyles.rowTitle}>{up.title}</Text>
-                    <View style={styles.approachingBadge}>
-                      <Text style={styles.approachingBadgeText}>Yaklaşıyor</Text>
-                    </View>
-                  </View>
-                  <Text style={sharedStyles.rowSub}>
-                    {up.kindLabel} • Ayın {up.dueDay}. günü (
-                    {up.daysLeft === 0 ? 'Bugün' : `${up.daysLeft} gün kaldı`})
-                  </Text>
-                </View>
-                <Text style={[styles.feedAmount, { color: COLORS.amber }]}>
-                  {formatTRY(up.amount)}
+            ))}
+            {dueSubs.map((sub) => (
+              <View key={sub.id} style={styles.dueStripRow}>
+                <Text style={[styles.dueStripText, styles.flexShrink1]} numberOfLines={1}>
+                  Abonelik günü: {sub.name} ({formatTRY(sub.amount)})
                 </Text>
+                <Pressable
+                  style={styles.dueApproveBtn}
+                  onPress={() => {
+                    const shouldDeduct =
+                      !isBillingDayBeforeLatestBalance(sub.billingDay) &&
+                      Boolean(sub.cardId);
+                    onToggleSubscriptionCharged(sub.id, shouldDeduct);
+                  }}
+                >
+                  <Text style={styles.dueApproveText}>Çekildi</Text>
+                </Pressable>
               </View>
             ))}
           </View>
         ) : null}
-      </View>
 
-      {history.length > 0 ? (
-        <View style={sharedStyles.card}>
-          <Text style={[sharedStyles.sectionTitle, { marginBottom: 6 }]}>
-            Son İşlem Geçmişi ({history.length})
+      {upcomingPayments.length > 0 ? (
+        <Pressable
+          style={styles.upcomingStrip}
+          onPress={() => setUpcomingSheetVisible(true)}
+        >
+          <Ionicons name="time-outline" size={16} color={COLORS.amber} />
+          <Text style={styles.upcomingStripText} numberOfLines={1}>
+            Yaklaşan: {upcomingPayments.length} ödeme · {formatTRY(upcomingTotal)}
           </Text>
-          {history.slice(0, 8).map((h) => (
-            <View key={h.id} style={styles.historyRow}>
-              <Text style={styles.historyTitle}>{h.label}</Text>
-              <Text style={styles.historyMeta}>
-                {new Date(h.createdAt).toLocaleTimeString('tr-TR', {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                })}
-              </Text>
-            </View>
-          ))}
-        </View>
+          <Ionicons name="chevron-forward" size={15} color={COLORS.subtext} />
+        </Pressable>
       ) : null}
 
+      <View style={styles.quickActionRow}>
+        <Pressable
+          style={({ pressed }) => [
+            styles.pillActionBtn,
+            pressed && { opacity: 0.85, transform: [{ scale: 0.98 }] },
+          ]}
+          onPress={openQuickIncomeModal}
+          accessibilityRole="button"
+          accessibilityLabel="Gelir ekle"
+        >
+          <Ionicons name="arrow-up-outline" size={16} color={COLORS.green} />
+          <Text style={styles.pillActionText} numberOfLines={1}>
+            Gelir Ekle
+          </Text>
+        </Pressable>
+
+        <Pressable
+          style={({ pressed }) => [
+            styles.pillCenterIconBtn,
+            pressed && { opacity: 0.85, transform: [{ scale: 0.94 }] },
+          ]}
+          onPress={() => (onOpenQuickNumpad ? onOpenQuickNumpad() : openQuickExpenseModal())}
+          accessibilityRole="button"
+          accessibilityLabel="Hızlı harcama numpad aç"
+        >
+          <Ionicons
+            name="flash"
+            size={19}
+            color={isDark ? '#38BDF8' : COLORS.primary}
+          />
+        </Pressable>
+
+        <Pressable
+          style={({ pressed }) => [
+            styles.pillActionBtn,
+            pressed && { opacity: 0.85, transform: [{ scale: 0.98 }] },
+          ]}
+          onPress={() => openQuickExpenseModal()}
+          accessibilityRole="button"
+          accessibilityLabel="Gider ekle"
+        >
+          <Ionicons name="arrow-down-outline" size={16} color={COLORS.red} />
+          <Text style={styles.pillActionText} numberOfLines={1}>
+            Gider Ekle
+          </Text>
+        </Pressable>
+      </View>
+
       <View style={sharedStyles.card}>
-        <View style={sharedStyles.sectionHeader}>
-          <View>
-            <Text style={sharedStyles.sectionTitle}>Gelir Kalemleri</Text>
-            <Text style={sharedStyles.rowSub}>
-              Takvimde yatış gününde görünür; onaylandığında bütçe ve karta işlenir.
-            </Text>
-          </View>
-          <Pressable style={sharedStyles.addButton} onPress={openAddModal}>
-            <Ionicons name="add" size={16} color={COLORS.primary} />
-            <Text style={sharedStyles.addButtonText}>Gelir Ekle</Text>
-          </Pressable>
+        <View style={styles.todayHeaderRow}>
+          <Text style={sharedStyles.sectionTitle} numberOfLines={1}>
+            {isCurrentMonth ? 'Bugünün Özeti' : `${formatMonthLabel(month.monthKey)} Özeti`}
+          </Text>
+          <Text style={styles.todayDateTag} numberOfLines={1}>
+            {isCurrentMonth ? formatDateLabel(todayKey) : 'Aylık'}
+          </Text>
         </View>
 
-        {sortedIncomes.length === 0 ? (
-          <Text style={sharedStyles.emptyText}>
-            Henüz gelir eklenmedi. Düzenli (harçlık, KYK, burs) veya tek seferlik gelir ekleyebilirsin.
-          </Text>
+        {isCurrentMonth && todayIncomeTotal === 0 && todayTotalOutflow === 0 ? (
+          <Text style={styles.calmEmptyText}>Bugün henüz gelir veya gider yok.</Text>
         ) : (
-          sortedIncomes.map((item) => {
-            const effectiveDay = Math.min(item.payDay, metrics.daysInMonth);
-            const recurring = item.isRecurring !== false;
-            const confirmed = item.isConfirmed !== false;
-            const appliedCardName = getCardName(item.appliedCardId);
-
-            return (
-              <View key={item.id} style={sharedStyles.rowItem}>
-                <Pressable
-                  style={{ flex: 1, paddingRight: 8 }}
-                  onPress={() => openEditModal(item)}
-                >
-                  <View style={styles.titleBadgeRow}>
-                    <Text style={sharedStyles.rowTitle}>{item.name}</Text>
-                    <View
-                      style={[
-                        styles.typeBadge,
-                        {
-                          backgroundColor: recurring
-                            ? COLORS.primarySoft
-                            : COLORS.amberSoft,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.typeBadgeText,
-                          { color: recurring ? COLORS.primary : COLORS.amber },
-                        ]}
-                      >
-                        {recurring ? 'Düzenli' : 'Tek Seferlik'}
-                      </Text>
-                    </View>
-                    <View
-                      style={[
-                        styles.typeBadge,
-                        {
-                          backgroundColor: confirmed
-                            ? COLORS.greenSoft
-                            : COLORS.neutralSoft,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.typeBadgeText,
-                          { color: confirmed ? COLORS.green : COLORS.subtext },
-                        ]}
-                      >
-                        {confirmed ? 'Yattı' : 'Bekleniyor'}
-                      </Text>
-                    </View>
-                  </View>
-
-                  <Text style={sharedStyles.rowSub}>
-                    {recurring ? `Her ayın ${effectiveDay}. günü` : `Ayın ${effectiveDay}. günü`}
-                  </Text>
-
-                  {item.appliedCardId && confirmed ? (
-                    <Text style={styles.appliedText}>
-                      ✓{' '}
-                      {appliedCardName
-                        ? `${appliedCardName} bakiyesine eklendi`
-                        : 'Banka kartına eklendi'}
-                    </Text>
-                  ) : null}
-
-                  {recurring ? (
-                    <Pressable
-                      onPress={() => onToggleIncomeConfirmed(item.id)}
-                      style={styles.statusToggleBtn}
-                    >
-                      <Text style={styles.statusToggleText}>
-                        {confirmed ? 'Onayı Kaldır (Beklemeye Al)' : 'Yattı Olarak Onayla'}
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                </Pressable>
-
-                <View style={styles.rightActions}>
-                  <Text
-                    style={[
-                      styles.incomeAmount,
-                      { color: confirmed ? COLORS.green : COLORS.subtext },
-                    ]}
-                  >
-                    {formatTRY(item.amount)}
-                  </Text>
-                  <Pressable onPress={() => openEditModal(item)} hitSlop={8}>
-                    <Ionicons name="pencil-outline" size={18} color={COLORS.subtext} />
-                  </Pressable>
-                  <Pressable onPress={() => handleDelete(item)} hitSlop={8}>
-                    <Ionicons name="trash-outline" size={18} color={COLORS.red} />
-                  </Pressable>
-                </View>
+          <View style={styles.summaryTilesRow}>
+            <Pressable
+              style={[styles.summaryTile, { backgroundColor: COLORS.greenSoft }]}
+              onPress={() => setDetailSheetType('income')}
+            >
+              <View style={styles.tileTopRow}>
+                <Text style={[styles.tileLabel, { color: COLORS.green }]} numberOfLines={1}>
+                  {isCurrentMonth ? 'Bugünkü Gelir' : 'Aylık Gelir'}
+                </Text>
+                <Ionicons name="chevron-forward" size={14} color={COLORS.green} />
               </View>
-            );
-          })
+              <Text style={[styles.tileAmount, { color: COLORS.green }]} numberOfLines={1}>
+                +{fmt(isCurrentMonth ? todayIncomeTotal : metrics.totalIncome)}
+              </Text>
+              <Text style={styles.tileMeta} numberOfLines={1}>
+                {isCurrentMonth
+                  ? todayIncomes.length > 0
+                    ? `${todayIncomes.length} kayıt · Detay`
+                    : 'Kayıt yok'
+                  : `${activeMonthIncomes.length} kayıt`}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              style={[styles.summaryTile, { backgroundColor: COLORS.redSoft }]}
+              onPress={() => setDetailSheetType('expense')}
+            >
+              <View style={styles.tileTopRow}>
+                <Text style={[styles.tileLabel, { color: COLORS.red }]} numberOfLines={1}>
+                  {isCurrentMonth ? 'Bugünkü Gider' : 'Aylık Gider'}
+                </Text>
+                <Ionicons name="chevron-forward" size={14} color={COLORS.red} />
+              </View>
+              <Text style={[styles.tileAmount, { color: COLORS.red }]} numberOfLines={1}>
+                -
+                {fmt(
+                  isCurrentMonth
+                    ? todayTotalOutflow
+                    : metrics.totalDailyExpenses + metrics.totalSubscriptions
+                )}
+              </Text>
+              <Text style={styles.tileMeta} numberOfLines={1}>
+                {isCurrentMonth
+                  ? todayExpenseItems.length + todayChargedSubs.length > 0
+                    ? `${todayExpenseItems.length + todayChargedSubs.length} kayıt · Detay`
+                    : 'Kayıt yok'
+                  : 'Takvimde incele'}
+              </Text>
+            </Pressable>
+          </View>
         )}
       </View>
 
-      <Modal visible={modalVisible} transparent animationType="slide">
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-          style={sharedStyles.modalOverlay}
-        >
-          <View style={sharedStyles.modalSheet}>
-            <ScrollView keyboardShouldPersistTaps="handled">
-              <Text style={sharedStyles.modalTitle}>
-                {editingId ? 'Geliri Düzenle' : 'Yeni Gelir Ekle'}
-              </Text>
+      {/* Aylık Kategori Baloncukları & 2 Sütunlu Gider Kartları */}
+      {categoryTotals.length > 0 ? (
+        <View style={styles.bubbleSectionWrap}>
+          <View style={styles.bubbleHero}>
+            <LiquidBackdrop variant="bubble" />
+            <View style={styles.bubbleHeaderRow}>
+              <Text style={styles.bubbleHeroTitle}>Kategori Dağılımı</Text>
+              <Pressable
+                style={styles.bubbleCalBtn}
+                onPress={() => onNavigateTab('expenses')}
+                accessibilityRole="button"
+                accessibilityLabel="Takvimde incele"
+              >
+                <Ionicons name="calendar-outline" size={15} color={COLORS.heroText} />
+              </Pressable>
+            </View>
 
-              <View style={styles.segmentRow}>
-                <Pressable
-                  style={[styles.segmentBtn, isRecurring && styles.segmentBtnActive]}
-                  onPress={() => handleToggleRecurring(true)}
-                >
-                  <Text
-                    style={[styles.segmentText, isRecurring && styles.segmentTextActive]}
+            <View style={styles.bubblesCluster}>
+              {categoryTotals.slice(0, 6).map((ct) => {
+                const pct =
+                  metrics.totalDailyExpenses > 0
+                    ? Math.round((ct.total / metrics.totalDailyExpenses) * 100)
+                    : 0;
+                const size = Math.max(76, Math.min(126, 72 + pct * 1.45));
+                const iconName = CATEGORY_ICONS[ct.category] ?? 'pricetag-outline';
+                return (
+                  <View
+                    key={ct.category}
+                    style={[
+                      styles.glassBubble,
+                      {
+                        width: size,
+                        height: size,
+                        borderRadius: size / 2,
+                      },
+                    ]}
                   >
-                    Aylık Düzenli
+                    <Ionicons name={iconName} size={18} color={COLORS.heroText} />
+                    <Text style={styles.bubbleCatName} numberOfLines={1}>
+                      {ct.category}
+                    </Text>
+                    <Text style={styles.bubblePct}>%{pct}</Text>
+                  </View>
+                );
+              })}
+            </View>
+          </View>
+
+          <View style={styles.bubbleBottomSheet}>
+            <View style={styles.bubbleSheetHeader}>
+              <Text style={sharedStyles.sectionTitle}>Harcamalar</Text>
+              <Pressable onPress={() => onNavigateTab('expenses')}>
+                <Text style={styles.viewAllLink}>Takvimde Gör</Text>
+              </Pressable>
+            </View>
+            <Text style={styles.bubbleTotalAmount}>
+              {fmt(metrics.totalDailyExpenses)}
+            </Text>
+
+            <View style={styles.categoryGrid}>
+              {categoryTotals.map((ct) => {
+                const iconName = CATEGORY_ICONS[ct.category] ?? 'pricetag-outline';
+                return (
+                  <View key={ct.category} style={styles.categoryGridCard}>
+                    <View style={styles.categoryGridTop}>
+                      <Text style={styles.categoryGridName} numberOfLines={1}>
+                        {ct.category}
+                      </Text>
+                      <Ionicons name={iconName} size={14} color={COLORS.subtext} />
+                    </View>
+                    <Text style={styles.categoryGridAmt} numberOfLines={1}>
+                      {fmt(ct.total)}
+                    </Text>
+                  </View>
+                );
+              })}
+            </View>
+          </View>
+        </View>
+      ) : null}
+      </View>
+
+      <AppModal
+        visible={detailSheetType !== null}
+        onClose={() => setDetailSheetType(null)}
+        keyboardAvoid={false}
+      >
+            <View style={styles.modalHeaderBar}>
+              <Text style={sharedStyles.modalTitle}>
+                {detailSheetType === 'income'
+                  ? isCurrentMonth
+                    ? 'Bugünkü Gelirler'
+                    : 'Aylık Gelirler'
+                  : isCurrentMonth
+                  ? 'Bugünkü Giderler'
+                  : 'Aylık Giderler'}
+              </Text>
+              <Pressable onPress={() => setDetailSheetType(null)} hitSlop={8}>
+                <Ionicons name="close" size={22} color={COLORS.subtext} />
+              </Pressable>
+            </View>
+
+            <ScrollView style={{ maxHeight: 360 }}>
+              {detailSheetType === 'income' ? (
+                (isCurrentMonth ? todayIncomes : activeMonthIncomes).length === 0 ? (
+                  <Text style={sharedStyles.emptyText}>Kayıt bulunmuyor.</Text>
+                ) : (
+                  (isCurrentMonth ? todayIncomes : activeMonthIncomes).map((inc) => {
+                    const cardName = getCardName(inc.appliedCardId ?? inc.cardId);
+                    return (
+                      <View key={inc.id} style={sharedStyles.rowItem}>
+                        <View style={styles.flexShrink1}>
+                          <Text style={sharedStyles.rowTitle} numberOfLines={1}>
+                            {inc.name}
+                          </Text>
+                          <Text style={sharedStyles.rowSub} numberOfLines={1}>
+                            {inc.payDay}. gün{cardName ? ` · ${cardName}` : ''}
+                          </Text>
+                        </View>
+                        <View style={styles.detailRightActions}>
+                          <Text style={[styles.detailAmt, { color: COLORS.green }]}>
+                            +{formatTRY(inc.amount)}
+                          </Text>
+                          <Pressable
+                            onPress={() =>
+                              confirmAction(
+                                'Geliri Sil',
+                                `"${inc.name}" silinsin mi?`,
+                                () => {
+                                  onDeleteIncome(inc.id);
+                                  if (
+                                    (isCurrentMonth ? todayIncomes : activeMonthIncomes)
+                                      .length <= 1
+                                  ) {
+                                    setDetailSheetType(null);
+                                  }
+                                }
+                              )
+                            }
+                            hitSlop={8}
+                          >
+                            <Ionicons name="trash-outline" size={16} color={COLORS.red} />
+                          </Pressable>
+                        </View>
+                      </View>
+                    );
+                  })
+                )
+              ) : isCurrentMonth ? (
+                todayExpenseItems.length === 0 && todayChargedSubs.length === 0 ? (
+                  <Text style={sharedStyles.emptyText}>Bugün gider kaydı yok.</Text>
+                ) : (
+                  <>
+                    {todayChargedSubs.map((sub) => (
+                      <View key={sub.id} style={sharedStyles.rowItem}>
+                        <View style={styles.flexShrink1}>
+                          <Text style={sharedStyles.rowTitle} numberOfLines={1}>
+                            {sub.name}
+                          </Text>
+                          <Text style={sharedStyles.rowSub} numberOfLines={1}>
+                            Abonelik · Çekildi
+                          </Text>
+                        </View>
+                        <Text style={[styles.detailAmt, { color: COLORS.red }]}>
+                          -{formatTRY(sub.amount)}
+                        </Text>
+                      </View>
+                    ))}
+                    {todayExpenseItems.map((det) => {
+                      const cardLabel = getCardName(det.appliedCardId ?? det.cardId);
+                      return (
+                        <View key={det.id} style={sharedStyles.rowItem}>
+                          <Pressable
+                            style={styles.flexShrink1}
+                            onPress={() => {
+                              setDetailSheetType(null);
+                              openQuickExpenseModal(det, todayKey);
+                            }}
+                          >
+                            <Text style={sharedStyles.rowTitle} numberOfLines={1}>
+                              {det.category ?? 'Gider'}
+                              {det.note ? ` · ${det.note}` : ''}
+                            </Text>
+                            <Text style={sharedStyles.rowSub} numberOfLines={1}>
+                              {cardLabel ?? 'Kart bağımsız'}
+                            </Text>
+                          </Pressable>
+                          <View style={styles.detailRightActions}>
+                            <Text style={[styles.detailAmt, { color: COLORS.red }]}>
+                              -{formatTRY(det.amount)}
+                            </Text>
+                            <Pressable
+                              onPress={() =>
+                                confirmAction(
+                                  'Harcamayı Sil',
+                                  `${formatTRY(det.amount)} silinsin mi?`,
+                                  () => {
+                                    onDeleteExpenseDetail(todayKey, det.id);
+                                    if (
+                                      todayExpenseItems.length +
+                                        todayChargedSubs.length <=
+                                      1
+                                    ) {
+                                      setDetailSheetType(null);
+                                    }
+                                  }
+                                )
+                              }
+                              hitSlop={8}
+                            >
+                              <Ionicons
+                                name="trash-outline"
+                                size={16}
+                                color={COLORS.red}
+                              />
+                            </Pressable>
+                          </View>
+                        </View>
+                      );
+                    })}
+                  </>
+                )
+              ) : (
+                <Pressable
+                  style={styles.goCalendarBtn}
+                  onPress={() => {
+                    setDetailSheetType(null);
+                    onNavigateTab('expenses');
+                  }}
+                >
+                  <Text style={styles.goCalendarBtnText}>
+                    Aylık gider detaylarını Takvim sekmesinde gör
                   </Text>
                 </Pressable>
+              )}
+            </ScrollView>
+      </AppModal>
+
+      <AppModal
+        visible={upcomingSheetVisible}
+        onClose={() => setUpcomingSheetVisible(false)}
+        keyboardAvoid={false}
+      >
+            <View style={styles.modalHeaderBar}>
+              <Text style={sharedStyles.modalTitle}>Yaklaşan Ödemeler (7 Gün)</Text>
+              <Pressable onPress={() => setUpcomingSheetVisible(false)} hitSlop={8}>
+                <Ionicons name="close" size={22} color={COLORS.subtext} />
+              </Pressable>
+            </View>
+            <ScrollView style={{ maxHeight: 340 }}>
+              {upcomingPayments.map((up) => (
+                <View key={up.id} style={sharedStyles.rowItem}>
+                  <View style={styles.flexShrink1}>
+                    <Text style={sharedStyles.rowTitle} numberOfLines={1}>
+                      {up.title}
+                    </Text>
+                    <Text style={sharedStyles.rowSub} numberOfLines={1}>
+                      {up.kindLabel} · {formatDateLabel(up.dateKey)} (
+                      {up.daysLeft === 0 ? 'Bugün' : `${up.daysLeft} gün kaldı`})
+                    </Text>
+                  </View>
+                  <Text style={[styles.detailAmt, { color: COLORS.amber }]}>
+                    {formatTRY(up.amount)}
+                  </Text>
+                </View>
+              ))}
+            </ScrollView>
+      </AppModal>
+
+      <AppModal
+        visible={expModalVisible}
+        onClose={() => setExpModalVisible(false)}
+      >
+            <ScrollView keyboardShouldPersistTaps="handled">
+              <View style={styles.modalHeaderBar}>
+                <Text style={sharedStyles.modalTitle}>
+                  {expEditingId ? 'Gideri Düzenle' : 'Hızlı Gider Ekle'}
+                </Text>
                 <Pressable
-                  style={[styles.segmentBtn, !isRecurring && styles.segmentBtnActive]}
-                  onPress={() => handleToggleRecurring(false)}
+                  style={styles.datePickerPill}
+                  onPress={() => setExpDatePickerOpen((v) => !v)}
                 >
-                  <Text
-                    style={[styles.segmentText, !isRecurring && styles.segmentTextActive]}
-                  >
-                    Tek Seferlik
+                  <Ionicons name="calendar-outline" size={14} color={COLORS.primary} />
+                  <Text style={styles.datePickerPillText} numberOfLines={1}>
+                    {expDateKey === todayKey
+                      ? `${formatDateLabel(expDateKey)} · Bugün`
+                      : formatDateLabel(expDateKey)}
                   </Text>
                 </Pressable>
               </View>
 
-              <Text style={sharedStyles.label}>Gelir Adı</Text>
-              <TextInput
-                style={sharedStyles.input}
-                placeholder={
-                  isRecurring
-                    ? 'Örn: Harçlık, KYK Kredisi, Burs'
-                    : 'Örn: Ek İş, Hediye, Satış Geliri'
-                }
-                placeholderTextColor={COLORS.subtext}
-                value={nameInput}
-                onChangeText={setNameInput}
-              />
-
-              <Text style={sharedStyles.label}>Tutar (₺)</Text>
-              <TextInput
-                style={sharedStyles.input}
-                placeholder="0"
-                placeholderTextColor={COLORS.subtext}
-                keyboardType="number-pad"
-                value={amountInput}
-                onFocus={() => {
-                  if (amountInput === '0') setAmountInput('');
-                }}
-                onChangeText={(txt) =>
-                  setAmountInput((prev) => sanitizeNumericTyping(txt, prev))
-                }
-              />
-
-              <Text style={sharedStyles.label}>
-                {isRecurring
-                  ? 'Ayın Kaçında Yatıyor? (1 - 31)'
-                  : `Giriş Günü (1 - ${metrics.daysInMonth})`}
-              </Text>
-              <TextInput
-                style={sharedStyles.input}
-                placeholder="1"
-                placeholderTextColor={COLORS.subtext}
-                keyboardType="number-pad"
-                value={payDayInput}
-                onFocus={() => {
-                  if (payDayInput === '0') setPayDayInput('');
-                }}
-                onChangeText={(txt) =>
-                  setPayDayInput((prev) => sanitizeNumericTyping(txt, prev))
-                }
-              />
-
-              {isRecurring ? (
-                <View style={styles.cardSyncBox}>
-                  <View style={styles.cardSyncHeader}>
-                    <View style={{ flex: 1, paddingRight: 10 }}>
-                      <Text style={styles.cardSyncTitle}>Bu ay hesaba yattı mı?</Text>
-                      <Text style={styles.cardSyncSub}>
-                        Kapalıysa takvimde gününde görünür, günü gelince onaylarsın.
+              {expDatePickerOpen ? (
+                <View style={styles.miniCalBox}>
+                  <View style={styles.weekRow}>
+                    {WEEKDAYS_TR.map((wd) => (
+                      <Text key={wd} style={styles.weekDayText}>
+                        {wd}
                       </Text>
-                    </View>
-                    <Switch
-                      value={isConfirmed}
-                      onValueChange={setIsConfirmed}
-                      trackColor={{ false: '#D1D5DB', true: '#86EFAC' }}
-                      thumbColor={isConfirmed ? COLORS.green : '#F9FAFB'}
-                    />
+                    ))}
+                  </View>
+                  <View style={styles.calendarGrid}>
+                    {calendarCells.map((cell) => {
+                      if (!cell.day || !cell.dateKey) {
+                        return <View key={cell.key} style={styles.dayCellWrapper} />;
+                      }
+                      const active = cell.dateKey === expDateKey;
+                      return (
+                        <View key={cell.key} style={styles.dayCellWrapper}>
+                          <Pressable
+                            style={[
+                              styles.miniDayBtn,
+                              active && styles.miniDaySelected,
+                            ]}
+                            onPress={() => handleSelectQuickExpDate(cell.dateKey!)}
+                          >
+                            <Text
+                              style={[
+                                styles.miniDayText,
+                                active && { color: '#FFFFFF', fontWeight: '800' },
+                              ]}
+                            >
+                              {cell.day}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      );
+                    })}
                   </View>
                 </View>
               ) : null}
 
+              <Text style={sharedStyles.label}>Tutar (₺)</Text>
+              <TextInput
+                style={[sharedStyles.input, styles.bigAmountInput]}
+                placeholder="0"
+                placeholderTextColor={COLORS.subtext}
+                keyboardType="number-pad"
+                value={expAmount}
+                autoFocus
+                onFocus={() => {
+                  if (expAmount === '0') setExpAmount('');
+                }}
+                onChangeText={(txt) =>
+                  setExpAmount((prev) => sanitizeNumericTyping(txt, prev))
+                }
+              />
+
+              <Text style={sharedStyles.label}>Kategori</Text>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.horizontalChipsRow}
+              >
+                {EXPENSE_CATEGORIES.map((cat) => {
+                  const active = expCategory === cat;
+                  return (
+                    <Pressable
+                      key={cat}
+                      style={[
+                        styles.categoryChip,
+                        active && styles.categoryChipActive,
+                      ]}
+                      onPress={() => setExpCategory(cat)}
+                    >
+                      <Text
+                        style={[
+                          styles.categoryChipText,
+                          active && styles.categoryChipTextActive,
+                        ]}
+                      >
+                        {cat}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+
+              <Text style={sharedStyles.label}>Not (Opsiyonel)</Text>
+              <TextInput
+                style={sharedStyles.input}
+                placeholder="Kısa not"
+                placeholderTextColor={COLORS.subtext}
+                value={expNote}
+                onChangeText={setExpNote}
+              />
+
               <View style={styles.cardSyncBox}>
                 <View style={styles.cardSyncHeader}>
-                  <View style={{ flex: 1, paddingRight: 10 }}>
+                  <View style={[styles.flexShrink1, { paddingRight: 10 }]}>
                     <Text style={styles.cardSyncTitle}>
-                      Onaylandığında banka kartına eklensin
+                      {expSourceType === 'credit'
+                        ? 'Kredi limitinden düşsün'
+                        : 'Banka kartından düşsün'}
                     </Text>
-                    <Text style={styles.cardSyncSub}>
-                      {bankCards.length === 0
-                        ? 'Kartlar sekmesinden banka kartı ekleyebilirsin.'
-                        : 'Seçilen banka kartının bakiyesine eklenir.'}
-                    </Text>
+                    {isExpDateOlder ? (
+                      <Text style={styles.pastBadgeText}>
+                        Geçmiş kayıt · Bakiyeden düşmez
+                      </Text>
+                    ) : null}
                   </View>
-                  <Switch
-                    value={applyToCard}
-                    disabled={bankCards.length === 0}
+                  <CheckToggle
+                    variant="pill"
+                    value={expDeduct}
+                    disabled={!hasAnyChargeSource}
+                    accessibilityLabel="Karttan düşsün"
                     onValueChange={(val) => {
-                      setApplyToCard(val);
-                      if (val && !selectedCardId && bankCards.length > 0) {
-                        setSelectedCardId(bankCards[0].id);
+                      setExpDeduct(val);
+                      if (val && !expCardId) {
+                        if (expSourceType === 'credit' && creditCards[0]) {
+                          setExpCardId(creditCards[0].id);
+                        } else if (bankCards[0]) {
+                          setExpCardId(bankCards[0].id);
+                        } else if (creditCards[0]) {
+                          setExpSourceType('credit');
+                          setExpCardId(creditCards[0].id);
+                        }
                       }
                     }}
-                    trackColor={{ false: '#D1D5DB', true: '#93C5FD' }}
-                    thumbColor={applyToCard ? COLORS.primary : '#F9FAFB'}
                   />
                 </View>
 
-                {applyToCard && bankCards.length > 0 ? (
+                {expDeduct && hasAnyChargeSource ? (
+                  <>
+                    <View style={styles.sourceSwitchRow}>
+                      <Pressable
+                        style={[
+                          styles.sourceBtn,
+                          expSourceType === 'debit' && styles.sourceBtnActive,
+                        ]}
+                        onPress={() => handleSelectQuickExpSource('debit')}
+                      >
+                        <Text
+                          style={[
+                            styles.sourceBtnText,
+                            expSourceType === 'debit' && styles.sourceBtnTextActive,
+                          ]}
+                        >
+                          Banka Kartı
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        style={[
+                          styles.sourceBtn,
+                          expSourceType === 'credit' && styles.sourceBtnActive,
+                        ]}
+                        onPress={() => handleSelectQuickExpSource('credit')}
+                      >
+                        <Text
+                          style={[
+                            styles.sourceBtnText,
+                            expSourceType === 'credit' && styles.sourceBtnTextActive,
+                          ]}
+                        >
+                          Kredi Limiti
+                        </Text>
+                      </Pressable>
+                    </View>
+
+                    <View style={styles.cardChipsWrap}>
+                      {(expSourceType === 'debit' ? bankCards : creditCards).map((c) => {
+                        const active = expCardId === c.id;
+                        const valLabel =
+                          expSourceType === 'debit'
+                            ? formatTRY(c.balance)
+                            : formatTRY(getCreditAvailableLimit(c));
+                        return (
+                          <Pressable
+                            key={c.id}
+                            style={[styles.cardChip, active && styles.cardChipActive]}
+                            onPress={() => setExpCardId(c.id)}
+                          >
+                            <Text
+                              style={[
+                                styles.cardChipText,
+                                active && styles.cardChipTextActive,
+                              ]}
+                            >
+                              {c.name} ({valLabel})
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </>
+                ) : null}
+              </View>
+
+              {expError ? <Text style={sharedStyles.errorText}>{expError}</Text> : null}
+
+              <View style={sharedStyles.modalActions}>
+                <Pressable
+                  style={sharedStyles.btnSecondary}
+                  onPress={() => setExpModalVisible(false)}
+                >
+                  <Text style={sharedStyles.btnSecondaryText}>İptal</Text>
+                </Pressable>
+                <Pressable style={sharedStyles.btnPrimary} onPress={handleSaveQuickExpense}>
+                  <Text style={sharedStyles.btnPrimaryText}>
+                    {expEditingId ? 'Güncelle' : 'Ekle'}
+                  </Text>
+                </Pressable>
+              </View>
+            </ScrollView>
+      </AppModal>
+
+      <AppModal
+        visible={incModalVisible}
+        onClose={() => setIncModalVisible(false)}
+      >
+            <ScrollView keyboardShouldPersistTaps="handled">
+              <View style={styles.modalHeaderBar}>
+                <Text style={sharedStyles.modalTitle}>Hızlı Gelir Ekle</Text>
+                <Pressable
+                  style={styles.datePickerPill}
+                  onPress={() => setIncDatePickerOpen((v) => !v)}
+                >
+                  <Ionicons name="calendar-outline" size={14} color={COLORS.primary} />
+                  <Text style={styles.datePickerPillText} numberOfLines={1}>
+                    {incDateKey === todayKey
+                      ? `${formatDateLabel(incDateKey)} · Bugün`
+                      : formatDateLabel(incDateKey)}
+                  </Text>
+                </Pressable>
+              </View>
+
+              {incDatePickerOpen ? (
+                <View style={styles.miniCalBox}>
+                  <View style={styles.weekRow}>
+                    {WEEKDAYS_TR.map((wd) => (
+                      <Text key={wd} style={styles.weekDayText}>
+                        {wd}
+                      </Text>
+                    ))}
+                  </View>
+                  <View style={styles.calendarGrid}>
+                    {calendarCells.map((cell) => {
+                      if (!cell.day || !cell.dateKey) {
+                        return <View key={cell.key} style={styles.dayCellWrapper} />;
+                      }
+                      const active = cell.dateKey === incDateKey;
+                      return (
+                        <View key={cell.key} style={styles.dayCellWrapper}>
+                          <Pressable
+                            style={[
+                              styles.miniDayBtn,
+                              active && styles.miniDaySelected,
+                            ]}
+                            onPress={() => {
+                              setIncDateKey(cell.dateKey!);
+                              setIncDatePickerOpen(false);
+                            }}
+                          >
+                            <Text
+                              style={[
+                                styles.miniDayText,
+                                active && { color: '#FFFFFF', fontWeight: '800' },
+                              ]}
+                            >
+                              {cell.day}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      );
+                    })}
+                  </View>
+                </View>
+              ) : null}
+
+              <Text style={sharedStyles.label}>Tutar (₺)</Text>
+              <TextInput
+                style={[sharedStyles.input, styles.bigAmountInput]}
+                placeholder="0"
+                placeholderTextColor={COLORS.subtext}
+                keyboardType="number-pad"
+                value={incAmount}
+                autoFocus
+                onFocus={() => {
+                  if (incAmount === '0') setIncAmount('');
+                }}
+                onChangeText={(txt) =>
+                  setIncAmount((prev) => sanitizeNumericTyping(txt, prev))
+                }
+              />
+
+              <Text style={sharedStyles.label}>Gelir Adı</Text>
+              <TextInput
+                style={sharedStyles.input}
+                placeholder="Örn: Harçlık, Ek Gelir"
+                placeholderTextColor={COLORS.subtext}
+                value={incName}
+                onChangeText={setIncName}
+              />
+
+              <View style={styles.sourceSwitchRow}>
+                <Pressable
+                  style={[styles.sourceBtn, !incIsRecurring && styles.sourceBtnActive]}
+                  onPress={() => setIncIsRecurring(false)}
+                >
+                  <Text
+                    style={[
+                      styles.sourceBtnText,
+                      !incIsRecurring && styles.sourceBtnTextActive,
+                    ]}
+                  >
+                    Tek Seferlik
+                  </Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.sourceBtn, incIsRecurring && styles.sourceBtnActive]}
+                  onPress={() => setIncIsRecurring(true)}
+                >
+                  <Text
+                    style={[
+                      styles.sourceBtnText,
+                      incIsRecurring && styles.sourceBtnTextActive,
+                    ]}
+                  >
+                    Aylık Düzenli
+                  </Text>
+                </Pressable>
+              </View>
+
+              {incIsRecurring ? (
+                <>
+                  <Text style={sharedStyles.label}>Mühlet (Ay · Opsiyonel)</Text>
+                  <TextInput
+                    style={sharedStyles.input}
+                    placeholder="Süresiz"
+                    placeholderTextColor={COLORS.subtext}
+                    keyboardType="number-pad"
+                    value={incDuration}
+                    onChangeText={(txt) =>
+                      setIncDuration((prev) => sanitizeNumericTyping(txt, prev))
+                    }
+                  />
+                </>
+              ) : null}
+
+              <View style={styles.cardSyncBox}>
+                <View style={styles.cardSyncHeader}>
+                  <Text style={styles.cardSyncTitle}>Banka kartına eklensin</Text>
+                  <CheckToggle
+                    variant="pill"
+                    value={incApplyToCard}
+                    disabled={bankCards.length === 0}
+                    accessibilityLabel="Banka kartına eklensin"
+                    onValueChange={(val) => {
+                      setIncApplyToCard(val);
+                      if (val && !incCardId && bankCards.length > 0) {
+                        setIncCardId(bankCards[0].id);
+                      }
+                    }}
+                  />
+                </View>
+
+                {incApplyToCard && bankCards.length > 0 ? (
                   <View style={styles.cardChipsWrap}>
                     {bankCards.map((card) => {
-                      const active = selectedCardId === card.id;
+                      const active = incCardId === card.id;
                       return (
                         <Pressable
                           key={card.id}
                           style={[styles.cardChip, active && styles.cardChipActive]}
-                          onPress={() => setSelectedCardId(card.id)}
+                          onPress={() => setIncCardId(card.id)}
                         >
                           <Text
                             style={[
@@ -1132,457 +1574,511 @@ export default function OverviewTab({
                 ) : null}
               </View>
 
-              {error ? <Text style={sharedStyles.errorText}>{error}</Text> : null}
+              {incError ? <Text style={sharedStyles.errorText}>{incError}</Text> : null}
 
               <View style={sharedStyles.modalActions}>
                 <Pressable
                   style={sharedStyles.btnSecondary}
-                  onPress={() => setModalVisible(false)}
+                  onPress={() => setIncModalVisible(false)}
                 >
                   <Text style={sharedStyles.btnSecondaryText}>İptal</Text>
                 </Pressable>
-                <Pressable style={sharedStyles.btnPrimary} onPress={handleSave}>
-                  <Text style={sharedStyles.btnPrimaryText}>Kaydet</Text>
+                <Pressable style={sharedStyles.btnPrimary} onPress={handleSaveQuickIncome}>
+                  <Text style={sharedStyles.btnPrimaryText}>Ekle</Text>
                 </Pressable>
               </View>
             </ScrollView>
-          </View>
-        </KeyboardAvoidingView>
-      </Modal>
+      </AppModal>
     </ScrollView>
   );
 }
 
-const styles = StyleSheet.create({
-  emptyPastCard: {
+const createStyles = (COLORS: ThemeColors, isDark: boolean, isNarrow: boolean) =>
+  StyleSheet.create({
+  flexShrink1: {
+    flexShrink: 1,
+    minWidth: 0,
+    flex: 1,
+  },
+  bigAmountInput: {
+    fontSize: 22,
+    fontWeight: '800',
+    paddingVertical: 12,
+  },
+  emptyCard: {
     backgroundColor: COLORS.card,
     borderRadius: 16,
-    padding: 28,
+    padding: 24,
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: 1,
     borderColor: COLORS.border,
     marginTop: 12,
-    gap: 6,
-  },
-  emptyPastTitle: {
-    fontSize: 16,
-    fontWeight: '800',
-    color: COLORS.text,
-  },
-  emptyPastSub: {
-    fontSize: 12.5,
-    color: COLORS.subtext,
-    textAlign: 'center',
-  },
-  futurePlanBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    backgroundColor: COLORS.primarySoft,
-    borderRadius: 14,
-    padding: 12,
-    borderWidth: 1,
-    borderColor: '#93C5FD',
-  },
-  futurePlanTitle: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: COLORS.primary,
-  },
-  futurePlanSub: {
-    fontSize: 11.5,
-    color: COLORS.text,
-    marginTop: 2,
-  },
-  lowBudgetAlert: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    backgroundColor: COLORS.amberSoft,
-    borderRadius: 14,
-    padding: 12,
-    borderWidth: 1,
-    borderColor: '#FCD34D',
-  },
-  lowBudgetTitle: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: COLORS.amber,
-  },
-  lowBudgetSub: {
-    fontSize: 11.5,
-    color: COLORS.text,
-    marginTop: 2,
-  },
-  undoBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: COLORS.primarySoft,
-    borderRadius: 14,
-    padding: 12,
-    borderWidth: 1,
-    borderColor: '#93C5FD',
-  },
-  undoLabel: {
-    fontSize: 12.5,
-    fontWeight: '800',
-    color: COLORS.text,
-  },
-  undoSub: {
-    fontSize: 11,
-    color: COLORS.subtext,
-    marginTop: 1,
-  },
-  undoBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
     gap: 4,
-    backgroundColor: COLORS.primary,
-    paddingHorizontal: 11,
-    paddingVertical: 7,
-    borderRadius: 9,
   },
-  undoBtnText: {
-    color: '#FFFFFF',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  dueAlertCard: {
-    backgroundColor: COLORS.amberSoft,
-    borderRadius: 16,
-    padding: 14,
-    borderWidth: 1,
-    borderColor: '#FCD34D',
-  },
-  dueHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  dueTitle: {
+  emptyTitle: {
     fontSize: 15,
     fontWeight: '800',
     color: COLORS.text,
   },
-  dueSub: {
+  emptySub: {
     fontSize: 12,
     color: COLORS.subtext,
-    marginTop: 3,
-    marginBottom: 8,
   },
-  dueRow: {
+  lowBudgetStrip: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingTop: 8,
-    marginTop: 6,
-    borderTopWidth: 1,
-    borderTopColor: 'rgba(17,24,39,0.08)',
     gap: 8,
-  },
-  dueItemName: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: COLORS.text,
-  },
-  dueItemDay: {
-    fontSize: 11,
-    color: COLORS.subtext,
-  },
-  confirmBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: COLORS.green,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    borderRadius: 9,
-  },
-  confirmBtnText: {
-    color: '#FFFFFF',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  heroCard: {
-    backgroundColor: '#1E293B',
-    borderRadius: 18,
-    padding: 18,
-  },
-  topBalanceHeader: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    justifyContent: 'space-between',
-    gap: 10,
-    marginBottom: 12,
-  },
-  heroLabel: {
-    color: '#CBD5E1',
-    fontSize: 13,
-    fontWeight: '500',
-  },
-  heroAmount: {
-    color: '#FFFFFF',
-    fontSize: 28,
-    fontWeight: '800',
-    marginTop: 3,
-  },
-  exportBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: 'rgba(255,255,255,0.14)',
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    borderRadius: 9,
-  },
-  exportBtnText: {
-    color: '#FFFFFF',
-    fontSize: 11.5,
-    fontWeight: '700',
-  },
-  creditSummaryBox: {
-    backgroundColor: 'rgba(255,255,255,0.06)',
+    backgroundColor: COLORS.redSoft,
     borderRadius: 12,
-    padding: 11,
-    marginBottom: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderWidth: 1,
+    borderColor: COLORS.red,
   },
-  creditSummaryTitle: {
-    color: '#E2E8F0',
-    fontSize: 12,
-    fontWeight: '700',
-    marginBottom: 7,
-  },
-  creditMiniRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  creditMiniStat: {
+  lowBudgetStripText: {
     flex: 1,
-  },
-  creditMiniLabel: {
-    color: '#94A3B8',
-    fontSize: 10,
-  },
-  creditMiniVal: {
-    color: '#F8FAFC',
-    fontSize: 12.5,
-    fontWeight: '800',
-    marginTop: 2,
-  },
-  twoStageBox: {
-    backgroundColor: 'rgba(255,255,255,0.06)',
-    borderRadius: 12,
-    padding: 11,
-    marginBottom: 12,
-  },
-  stageRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  stageDivider: {
-    marginTop: 9,
-    paddingTop: 9,
-    borderTopWidth: 1,
-    borderTopColor: 'rgba(255,255,255,0.1)',
-  },
-  stageTitle: {
-    color: '#F8FAFC',
     fontSize: 12,
     fontWeight: '700',
-  },
-  stageSub: {
-    color: '#94A3B8',
-    fontSize: 10.5,
-    marginTop: 1,
-  },
-  stageValue: {
-    color: '#FFFFFF',
-    fontSize: 15,
-    fontWeight: '800',
-  },
-  heroGrid: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    gap: 8,
-    borderTopWidth: 1,
-    borderTopColor: 'rgba(255,255,255,0.12)',
-    paddingTop: 12,
-  },
-  heroStat: {
-    flex: 1,
-  },
-  heroStatLabel: {
-    color: '#94A3B8',
-    fontSize: 11,
-  },
-  heroStatValue: {
-    color: '#F8FAFC',
-    fontSize: 13,
-    fontWeight: '700',
-    marginTop: 2,
-  },
-  catBarBlock: {
-    marginBottom: 9,
-  },
-  catBarTop: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: 3,
-  },
-  catBarName: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: COLORS.text,
-  },
-  catBarAmount: {
-    fontSize: 12,
-    fontWeight: '800',
     color: COLORS.red,
   },
-  catBarTrack: {
-    height: 7,
-    borderRadius: 999,
-    backgroundColor: COLORS.neutralSoft,
-    overflow: 'hidden',
+  dueStripCard: {
+    backgroundColor: COLORS.amberSoft,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderWidth: 1,
+    borderColor: '#FCD34D',
+    gap: 6,
   },
-  catBarFill: {
-    height: '100%',
-    borderRadius: 999,
-    backgroundColor: COLORS.primary,
-  },
-  feedRow: {
+  dueStripRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingVertical: 8,
-    borderTopWidth: 1,
-    borderTopColor: COLORS.border,
+    gap: 8,
   },
-  feedAmount: {
-    fontSize: 14,
+  dueStripText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.text,
+  },
+  dueApproveBtn: {
+    backgroundColor: COLORS.green,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+    flexShrink: 0,
+  },
+  dueApproveText: {
+    color: '#FFFFFF',
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  heroWrap: {
+    backgroundColor: COLORS.heroBg,
+    paddingHorizontal: 18,
+    paddingTop: 10,
+    paddingBottom: 22,
+    borderBottomLeftRadius: 34,
+    borderBottomRightRadius: 34,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.heroGlassBorder,
+    alignItems: 'center',
+    overflow: 'hidden',
+  },
+  heroInner: {
+    width: '100%',
+    maxWidth: 644,
+  },
+  pageScroll: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+  },
+  pageContent: {
+    paddingBottom: 104,
+  },
+  bodyContainer: {
+    width: '100%',
+    maxWidth: 680,
+    alignSelf: 'center',
+    padding: 16,
+    gap: 16,
+  },
+  heroCenterBlock: {
+    alignItems: 'center',
+    paddingTop: 6,
+    marginBottom: 18,
+  },
+  heroLabel: {
+    fontFamily: FONT_FAMILY,
+    color: COLORS.heroSubtext,
+    fontSize: 12,
+    fontWeight: '700',
+    letterSpacing: 1.1,
+    textTransform: 'uppercase',
+  },
+  heroAmountSplitRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    justifyContent: 'center',
+    marginTop: 6,
+    maxWidth: '100%',
+  },
+  heroAmount: {
+    fontFamily: FONT_FAMILY,
+    color: COLORS.heroText,
+    fontSize: isNarrow ? 46 : 56,
     fontWeight: '800',
+    letterSpacing: -2.1,
+    fontVariant: ['tabular-nums'],
+    flexShrink: 1,
   },
-  upcomingBlock: {
+  heroAmountDec: {
+    fontFamily: FONT_FAMILY,
+    color: COLORS.heroMuted,
+    fontSize: isNarrow ? 23 : 28,
+    fontWeight: '600',
+    letterSpacing: -0.6,
+    fontVariant: ['tabular-nums'],
+    marginLeft: 1,
+  },
+  limitPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 12,
+    backgroundColor: COLORS.heroGlass,
+    borderWidth: 1,
+    borderColor: COLORS.heroGlassBorder,
+    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    maxWidth: '100%',
+    ...LIQUID_GLASS_WEB,
+  },
+  limitPillLabel: {
+    fontFamily: FONT_FAMILY,
+    color: COLORS.heroSubtext,
+    fontSize: 12,
+    fontWeight: '500',
+    flexShrink: 1,
+  },
+  limitPillVal: {
+    fontFamily: FONT_FAMILY,
+    color: COLORS.heroPositive,
+    fontSize: 12.5,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  limitPillDot: {
+    width: 3,
+    height: 3,
+    borderRadius: 1.5,
+    backgroundColor: COLORS.heroMuted,
+  },
+  limitPillSub: {
+    fontFamily: FONT_FAMILY,
+    color: COLORS.heroNegative,
+    fontSize: 12,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+    flexShrink: 1,
+  },
+  dailyBox: {
+    backgroundColor: COLORS.heroGlass,
+    borderWidth: 1,
+    borderColor: COLORS.heroGlassBorder,
+    borderRadius: 20,
+    padding: 15,
+    ...LIQUID_GLASS_WEB,
+  },
+  dailyHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  dailyTitle: {
+    fontFamily: FONT_FAMILY,
+    color: COLORS.heroSubtext,
+    fontSize: 13,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  dailyHeroAmount: {
+    fontFamily: FONT_FAMILY,
+    color: COLORS.heroText,
+    fontSize: 20.5,
+    fontWeight: '800',
+    letterSpacing: -0.5,
+    fontVariant: ['tabular-nums'],
+    flexShrink: 0,
+  },
+  ratioTrack: {
+    height: 7,
+    borderRadius: 999,
+    backgroundColor: COLORS.heroDivider,
+    overflow: 'hidden',
+    marginTop: 10,
+  },
+  ratioFill: {
+    height: '100%',
+    borderRadius: 999,
+  },
+  ratioMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 6,
+    gap: 8,
+  },
+  ratioMetaText: {
+    color: COLORS.heroSubtext,
+    fontSize: 11.5,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  ratioPctText: {
+    fontSize: 12,
+    fontWeight: '800',
+    flexShrink: 0,
+  },
+  targetFooterRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
     marginTop: 12,
     paddingTop: 10,
     borderTopWidth: 1,
-    borderTopColor: COLORS.border,
+    borderTopColor: COLORS.heroDivider,
+    gap: 8,
   },
-  upcomingHeaderText: {
-    fontSize: 12,
-    fontWeight: '800',
-    color: COLORS.text,
-    marginBottom: 4,
-  },
-  upcomingRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: 7,
-    borderTopWidth: 1,
-    borderTopColor: COLORS.border,
-  },
-  approachingBadge: {
-    backgroundColor: COLORS.amberSoft,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 999,
-  },
-  approachingBadgeText: {
-    fontSize: 10,
-    fontWeight: '800',
-    color: COLORS.amber,
-  },
-  historyRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingVertical: 6,
-    borderTopWidth: 1,
-    borderTopColor: COLORS.border,
-  },
-  historyTitle: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: COLORS.text,
-  },
-  historyMeta: {
-    fontSize: 11,
-    color: COLORS.subtext,
-  },
-  titleBadgeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 6,
-  },
-  typeBadge: {
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 999,
-  },
-  typeBadgeText: {
-    fontSize: 10,
-    fontWeight: '700',
-  },
-  appliedText: {
+  targetFooterText: {
+    color: COLORS.heroMuted,
     fontSize: 11,
     fontWeight: '600',
-    color: COLORS.green,
-    marginTop: 3,
+    flexShrink: 1,
   },
-  statusToggleBtn: {
-    alignSelf: 'flex-start',
-    marginTop: 5,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 8,
-    backgroundColor: COLORS.neutralSoft,
+  upcomingStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: COLORS.card,
+    borderRadius: 18,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    shadowColor: '#0F172A',
+    shadowOpacity: 0.04,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 1,
   },
-  statusToggleText: {
-    fontSize: 11,
-    fontWeight: '600',
+  upcomingStripText: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '500',
     color: COLORS.text,
   },
-  rightActions: {
+  quickActionRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
   },
-  incomeAmount: {
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  segmentRow: {
-    flexDirection: 'row',
-    gap: 8,
-    marginBottom: 4,
-  },
-  segmentBtn: {
+  pillActionBtn: {
     flex: 1,
-    paddingVertical: 10,
-    borderRadius: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
     backgroundColor: COLORS.neutralSoft,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    height: 50,
+    borderRadius: 999,
+  },
+  pillActionText: {
+    fontFamily: FONT_FAMILY,
+    color: COLORS.text,
+    fontSize: 14,
+    fontWeight: '600',
+    letterSpacing: -0.2,
+  },
+  pillCenterIconBtn: {
+    width: 50,
+    height: 50,
+    borderRadius: 25,
+    backgroundColor: COLORS.primarySoft,
+    borderWidth: 1,
+    borderColor: isDark
+      ? 'rgba(56, 189, 248, 0.35)'
+      : 'rgba(29, 78, 216, 0.22)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  todayHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+    gap: 8,
+  },
+  todayDateTag: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: COLORS.subtext,
+  },
+  calmEmptyText: {
+    fontSize: 13,
+    color: COLORS.subtext,
+    textAlign: 'center',
+    paddingVertical: 12,
+  },
+  summaryTilesRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  summaryTile: {
+    flex: 1,
+    minWidth: 0,
+    borderRadius: 18,
+    padding: 14,
+  },
+  tileTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 4,
+  },
+  tileLabel: {
+    fontSize: 12,
+    fontWeight: '500',
+    flexShrink: 1,
+  },
+  tileAmount: {
+    fontFamily: FONT_FAMILY,
+    fontSize: 20,
+    fontWeight: '700',
+    letterSpacing: -0.5,
+    fontVariant: ['tabular-nums'],
+    marginTop: 6,
+  },
+  tileMeta: {
+    fontSize: 11,
+    color: COLORS.subtext,
+    marginTop: 4,
+  },
+  modalHeaderBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginBottom: 8,
+  },
+  detailRightActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    flexShrink: 0,
+  },
+  detailAmt: {
+    fontSize: 14,
+    fontWeight: '800',
+  },
+  goCalendarBtn: {
+    paddingVertical: 12,
+    borderRadius: 10,
+    backgroundColor: COLORS.primarySoft,
     alignItems: 'center',
   },
-  segmentBtnActive: {
+  goCalendarBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: COLORS.primary,
+  },
+  datePickerPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: COLORS.primarySoft,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 9,
+    flexShrink: 0,
+  },
+  datePickerPillText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: COLORS.primary,
+  },
+  miniCalBox: {
+    marginBottom: 10,
+    padding: 10,
+    borderRadius: 12,
+    backgroundColor: COLORS.neutralSoft,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  weekRow: {
+    flexDirection: 'row',
+    marginBottom: 4,
+  },
+  weekDayText: {
+    width: '14.285%',
+    textAlign: 'center',
+    fontSize: 10,
+    fontWeight: '700',
+    color: COLORS.subtext,
+  },
+  calendarGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+  },
+  dayCellWrapper: {
+    width: '14.285%',
+    padding: 2,
+  },
+  miniDayBtn: {
+    height: 34,
+    borderRadius: 8,
+    backgroundColor: COLORS.card,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  miniDaySelected: {
     backgroundColor: COLORS.primary,
   },
-  segmentText: {
-    fontSize: 13,
+  miniDayText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: COLORS.text,
+  },
+  horizontalChipsRow: {
+    gap: 7,
+    paddingVertical: 4,
+  },
+  categoryChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 9,
+    backgroundColor: COLORS.neutralSoft,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  categoryChipActive: {
+    backgroundColor: COLORS.primarySoft,
+    borderColor: COLORS.primary,
+  },
+  categoryChipText: {
+    fontSize: 12,
     fontWeight: '700',
     color: COLORS.text,
   },
-  segmentTextActive: {
-    color: '#FFFFFF',
+  categoryChipTextActive: {
+    color: COLORS.primary,
   },
   cardSyncBox: {
-    marginTop: 14,
+    marginTop: 12,
     padding: 12,
     borderRadius: 12,
     backgroundColor: COLORS.neutralSoft,
@@ -1599,10 +2095,37 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: COLORS.text,
   },
-  cardSyncSub: {
+  pastBadgeText: {
     fontSize: 11,
-    color: COLORS.subtext,
+    fontWeight: '700',
+    color: COLORS.amber,
     marginTop: 2,
+  },
+  sourceSwitchRow: {
+    flexDirection: 'row',
+    gap: 6,
+    marginTop: 10,
+  },
+  sourceBtn: {
+    flex: 1,
+    paddingVertical: 8,
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    backgroundColor: COLORS.card,
+    alignItems: 'center',
+  },
+  sourceBtnActive: {
+    borderColor: COLORS.primary,
+    backgroundColor: COLORS.primarySoft,
+  },
+  sourceBtnText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: COLORS.subtext,
+  },
+  sourceBtnTextActive: {
+    color: COLORS.primary,
   },
   cardChipsWrap: {
     flexDirection: 'row',
@@ -1629,5 +2152,133 @@ const styles = StyleSheet.create({
   },
   cardChipTextActive: {
     color: COLORS.primary,
+  },
+  bubbleSectionWrap: {
+    borderRadius: 26,
+    overflow: 'hidden',
+    backgroundColor: COLORS.card,
+    shadowColor: '#0F172A',
+    shadowOpacity: 0.05,
+    shadowRadius: 14,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 2,
+  },
+  bubbleHero: {
+    backgroundColor: COLORS.heroBg,
+    padding: 16,
+    paddingBottom: 26,
+    overflow: 'hidden',
+  },
+  bubbleHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 14,
+  },
+  bubbleHeroTitle: {
+    color: COLORS.heroText,
+    fontSize: 16,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+  },
+  bubbleCalBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: COLORS.heroGlass,
+    borderWidth: 1,
+    borderColor: COLORS.heroGlassBorder,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bubblesCluster: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 10,
+  },
+  glassBubble: {
+    backgroundColor: COLORS.heroGlass,
+    borderWidth: 1,
+    borderColor: COLORS.heroGlassBorder,
+    borderTopColor: isDark ? 'rgba(255, 255, 255, 0.42)' : 'rgba(255, 255, 255, 0.96)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 6,
+    ...LIQUID_GLASS_WEB,
+  },
+  bubbleCatName: {
+    color: COLORS.heroText,
+    fontSize: 11,
+    fontWeight: '600',
+    marginTop: 4,
+  },
+  bubblePct: {
+    color: COLORS.heroAccentText,
+    fontSize: 11.5,
+    fontWeight: '700',
+    marginTop: 1,
+  },
+  bubbleBottomSheet: {
+    backgroundColor: COLORS.card,
+    borderTopLeftRadius: 26,
+    borderTopRightRadius: 26,
+    marginTop: -16,
+    padding: 18,
+  },
+  bubbleSheetHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  viewAllLink: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    color: COLORS.primary,
+  },
+  bubbleTotalAmount: {
+    fontFamily: FONT_FAMILY,
+    fontSize: 32,
+    fontWeight: '800',
+    letterSpacing: -1.0,
+    fontVariant: ['tabular-nums'],
+    color: COLORS.text,
+    marginTop: 4,
+    marginBottom: 14,
+  },
+  categoryGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  categoryGridCard: {
+    flexBasis: '46.5%',
+    flexGrow: 1,
+    backgroundColor: COLORS.neutralSoft,
+    borderRadius: 18,
+    padding: 14,
+    gap: 6,
+  },
+  categoryGridTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6,
+  },
+  categoryGridName: {
+    fontFamily: FONT_FAMILY,
+    fontSize: 12.5,
+    fontWeight: '600',
+    color: COLORS.subtext,
+    flexShrink: 1,
+  },
+  categoryGridAmt: {
+    fontFamily: FONT_FAMILY,
+    fontSize: 17,
+    fontWeight: '700',
+    letterSpacing: -0.4,
+    fontVariant: ['tabular-nums'],
+    color: COLORS.text,
   },
 });

@@ -9,6 +9,10 @@ export interface IncomeItem {
   cardId?: string; // Hedef banka kartı
   appliedCardId?: string; // Bakiyesine gerçekten yansıtıldığı banka kartı
   appliedAmount?: number; // Bakiyesine yansıtılan tutar
+  startMonthKey?: string; // YYYY-MM (mühlet başlangıç ayı)
+  durationMonths?: number; // Mühlet: kaç ay aktif kalacağı (tanımsız/0 = süresiz)
+  remainingMonths?: number; // Seçili aya göre kalan ay sayısı
+  expiresAtMonthKey?: string; // YYYY-MM (son aktif ay)
 }
 
 export type SubscriptionSourceType = 'none' | 'debit' | 'credit';
@@ -28,6 +32,10 @@ export interface SubscriptionItem {
   appliedSourceType?: SubscriptionSourceType;
   appliedCardId?: string;
   appliedAmount?: number;
+  startMonthKey?: string; // YYYY-MM (mühlet başlangıç ayı)
+  durationMonths?: number; // Mühlet: kaç ay aktif kalacağı (tanımsız/0 = süresiz)
+  remainingMonths?: number; // Seçili aya göre kalan ay sayısı
+  expiresAtMonthKey?: string; // YYYY-MM (son aktif ay)
 }
 
 export type ExpenseCategoryType =
@@ -145,6 +153,8 @@ export interface SavingsLog {
   type: 'add' | 'withdraw';
   amount: number;
   note?: string;
+  cardId?: string; // Seçili banka kartı (opsiyonel; verilmezse karttan bağımsız)
+  accountId?: string;
 }
 
 export interface GoalItem {
@@ -161,6 +171,13 @@ export interface ActionHistoryEntry {
   snapshot: AppState;
 }
 
+export interface DailySpendableConfig {
+  targetDay: number; // 1 - 31 (gelecek ayda seçilebilen hedef gün)
+  targetMonthKey?: string; // YYYY-MM
+}
+
+export type ThemeMode = 'system' | 'light' | 'dark';
+
 export interface AppState {
   months: Record<string, MonthData>;
   cards: CardItem[];
@@ -168,6 +185,11 @@ export interface AppState {
   savingsLogs: SavingsLog[];
   goals: GoalItem[];
   history?: ActionHistoryEntry[];
+  lowBalanceThreshold?: number; // Varsayılan 4000, kullanıcı ayarlayabilir
+  dailySpendableConfig?: DailySpendableConfig;
+  lastUsedExpenseCardId?: string; // Son harcamada kullanılan kart (akıllı varsayılan)
+  lastUsedExpenseSourceType?: 'debit' | 'credit';
+  themeMode?: ThemeMode; // 'system' | 'light' | 'dark'
 }
 
-export type TabKey = 'overview' | 'expenses' | 'cards' | 'goals';
+export type TabKey = 'quick' | 'overview' | 'expenses' | 'cards' | 'goals';

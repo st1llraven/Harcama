@@ -11,9 +11,15 @@ import {
   SubscriptionItem,
   SubscriptionSourceType,
 } from '../types/budget';
-import { createId, getCurrentMonthKey, shiftMonthKey } from '../utils/budgetUtils';
+import {
+  createId,
+  getCurrentMonthKey,
+  getTodayDateKey,
+  shiftMonthKey,
+} from '../utils/budgetUtils';
 
 const STORAGE_KEY = 'harcama_budget_app_v1';
+export const DEFAULT_LOW_BALANCE_THRESHOLD = 4000;
 
 const VALID_CATEGORIES: ExpenseCategoryType[] = [
   'Yemek',
@@ -33,6 +39,78 @@ function normalizeCategory(cat?: string): ExpenseCategoryType {
   return 'Diğer';
 }
 
+function monthDiff(startMonthKey: string, targetMonthKey: string): number {
+  const [sy, sm] = startMonthKey.split('-').map(Number);
+  const [ty, tm] = targetMonthKey.split('-').map(Number);
+  if (!sy || !sm || !ty || !tm) return 0;
+  return (ty - sy) * 12 + (tm - sm);
+}
+
+function getEffectiveDurationMonths(item: {
+  durationMonths?: number;
+  remainingMonths?: number;
+  startMonthKey?: string;
+  expiresAtMonthKey?: string;
+}): number | undefined {
+  if (typeof item.expiresAtMonthKey === 'string' && item.expiresAtMonthKey.length >= 7) {
+    const startKey = item.startMonthKey || getCurrentMonthKey();
+    const span = monthDiff(startKey, item.expiresAtMonthKey) + 1;
+    return span > 0 ? span : 1;
+  }
+  if (typeof item.durationMonths === 'number' && Number.isFinite(item.durationMonths)) {
+    return item.durationMonths > 0 ? Math.floor(item.durationMonths) : undefined;
+  }
+  if (typeof item.remainingMonths === 'number' && Number.isFinite(item.remainingMonths)) {
+    return item.remainingMonths > 0 ? Math.floor(item.remainingMonths) : undefined;
+  }
+  return undefined;
+}
+
+export function isItemActiveForMonth(
+  item: {
+    startMonthKey?: string;
+    durationMonths?: number;
+    remainingMonths?: number;
+    expiresAtMonthKey?: string;
+  },
+  targetMonthKey: string
+): boolean {
+  const startKey = item.startMonthKey || targetMonthKey;
+  const elapsed = monthDiff(startKey, targetMonthKey);
+  if (elapsed < 0) return false;
+
+  if (item.expiresAtMonthKey) {
+    return targetMonthKey <= item.expiresAtMonthKey;
+  }
+
+  const duration = getEffectiveDurationMonths(item);
+  if (typeof duration === 'number' && duration > 0) {
+    return elapsed < duration;
+  }
+
+  return true;
+}
+
+export function getRemainingDurationForMonth(
+  item: {
+    startMonthKey?: string;
+    durationMonths?: number;
+    remainingMonths?: number;
+    expiresAtMonthKey?: string;
+  },
+  targetMonthKey: string
+): number | undefined {
+  if (item.expiresAtMonthKey) {
+    const rem = monthDiff(targetMonthKey, item.expiresAtMonthKey) + 1;
+    return Math.max(0, rem);
+  }
+  const duration = getEffectiveDurationMonths(item);
+  if (typeof duration !== 'number' || duration <= 0) return undefined;
+  const startKey = item.startMonthKey || targetMonthKey;
+  const elapsed = monthDiff(startKey, targetMonthKey);
+  return Math.max(0, duration - elapsed);
+}
+
 export function createEmptyMonth(monthKey: string): MonthData {
   return {
     monthKey,
@@ -46,8 +124,17 @@ export function createEmptyMonth(monthKey: string): MonthData {
 }
 
 function normalizeIncome(item: Partial<IncomeItem>): IncomeItem {
+  const currentKey = getCurrentMonthKey();
   const isRecurring = item.isRecurring ?? true;
   const isConfirmed = item.isConfirmed ?? true;
+  const startMonthKey = item.startMonthKey || currentKey;
+  const durationMonths = getEffectiveDurationMonths({ ...item, startMonthKey });
+  const expiresAtMonthKey =
+    item.expiresAtMonthKey ||
+    (durationMonths && durationMonths > 0
+      ? shiftMonthKey(startMonthKey, durationMonths - 1)
+      : undefined);
+
   return {
     id: item.id || createId(),
     name: item.name || 'Gelir',
@@ -63,10 +150,18 @@ function normalizeIncome(item: Partial<IncomeItem>): IncomeItem {
     cardId: item.cardId,
     appliedCardId: item.appliedCardId,
     appliedAmount: typeof item.appliedAmount === 'number' ? item.appliedAmount : 0,
+    startMonthKey,
+    durationMonths,
+    remainingMonths:
+      typeof durationMonths === 'number'
+        ? getRemainingDurationForMonth({ startMonthKey, durationMonths }, currentKey)
+        : item.remainingMonths,
+    expiresAtMonthKey,
   };
 }
 
 function normalizeSubscription(sub: Partial<SubscriptionItem>): SubscriptionItem {
+  const currentKey = getCurrentMonthKey();
   const inferredSource: SubscriptionSourceType =
     sub.sourceType === 'none' || sub.sourceType === 'debit' || sub.sourceType === 'credit'
       ? sub.sourceType
@@ -74,6 +169,13 @@ function normalizeSubscription(sub: Partial<SubscriptionItem>): SubscriptionItem
       ? 'debit'
       : 'none';
   const isCharged = sub.isCharged ?? true;
+  const startMonthKey = sub.startMonthKey || currentKey;
+  const durationMonths = getEffectiveDurationMonths({ ...sub, startMonthKey });
+  const expiresAtMonthKey =
+    sub.expiresAtMonthKey ||
+    (durationMonths && durationMonths > 0
+      ? shiftMonthKey(startMonthKey, durationMonths - 1)
+      : undefined);
 
   return {
     id: sub.id || createId(),
@@ -93,6 +195,13 @@ function normalizeSubscription(sub: Partial<SubscriptionItem>): SubscriptionItem
     appliedSourceType: sub.appliedSourceType,
     appliedCardId: sub.appliedCardId,
     appliedAmount: typeof sub.appliedAmount === 'number' ? sub.appliedAmount : 0,
+    startMonthKey,
+    durationMonths,
+    remainingMonths:
+      typeof durationMonths === 'number'
+        ? getRemainingDurationForMonth({ startMonthKey, durationMonths }, currentKey)
+        : sub.remainingMonths,
+    expiresAtMonthKey,
   };
 }
 
@@ -243,9 +352,15 @@ function normalizeCard(card: Partial<CardItem>): CardItem {
 function normalizeMonth(monthKey: string, raw?: Partial<MonthData>): MonthData {
   return {
     monthKey,
-    incomes: Array.isArray(raw?.incomes) ? raw.incomes.map(normalizeIncome) : [],
+    incomes: Array.isArray(raw?.incomes)
+      ? raw.incomes.map((inc) =>
+          normalizeIncome({ ...inc, startMonthKey: inc.startMonthKey || monthKey })
+        )
+      : [],
     subscriptions: Array.isArray(raw?.subscriptions)
-      ? raw.subscriptions.map(normalizeSubscription)
+      ? raw.subscriptions.map((sub) =>
+          normalizeSubscription({ ...sub, startMonthKey: sub.startMonthKey || monthKey })
+        )
       : [],
     dailyExpenses: normalizeDailyExpenses(raw?.dailyExpenses),
     dailyBalances:
@@ -271,6 +386,7 @@ export function createInitialState(): AppState {
     savingsLogs: [],
     goals: [],
     history: [],
+    lowBalanceThreshold: DEFAULT_LOW_BALANCE_THRESHOLD,
   };
 }
 
@@ -294,19 +410,28 @@ export function ensureMonthExists(state: AppState, targetMonthKey: string): AppS
     earlierKeys.length > 0 ? state.months[earlierKeys[earlierKeys.length - 1]] : null;
 
   if (existing) {
+    const normalizedExisting = normalizeMonth(targetMonthKey, existing);
+    const activeSubs = sourceSubs.filter(
+      (sub) => sub.isActive !== false && isItemActiveForMonth(sub, targetMonthKey)
+    );
     const needsSubsBackfill =
       (!existing.subscriptions || existing.subscriptions.length === 0) &&
-      sourceSubs.length > 0;
+      activeSubs.length > 0;
 
     if (!needsSubsBackfill && existing.dailyBalances) {
-      return state;
+      return {
+        ...state,
+        months: {
+          ...state.months,
+          [targetMonthKey]: normalizedExisting,
+        },
+      };
     }
 
-    const normalizedExisting = normalizeMonth(targetMonthKey, existing);
     const backfilledSubs = needsSubsBackfill
-      ? sourceSubs
-          .filter((sub) => sub.isActive !== false)
-          .map((sub) => ({
+      ? activeSubs.map((sub) => {
+          const durationMonths = getEffectiveDurationMonths(sub);
+          return normalizeSubscription({
             ...sub,
             id: createId(),
             isCharged: false,
@@ -314,7 +439,12 @@ export function ensureMonthExists(state: AppState, targetMonthKey: string): AppS
             appliedSourceType: undefined,
             appliedCardId: undefined,
             appliedAmount: 0,
-          }))
+            remainingMonths:
+              typeof durationMonths === 'number'
+                ? getRemainingDurationForMonth(sub, targetMonthKey)
+                : sub.remainingMonths,
+          });
+        })
       : normalizedExisting.subscriptions;
 
     return {
@@ -333,28 +463,42 @@ export function ensureMonthExists(state: AppState, targetMonthKey: string): AppS
     monthKey: targetMonthKey,
     incomes: sourceMonth
       ? sourceMonth.incomes
-          .filter((item) => item.isRecurring !== false)
-          .map((item) => ({
-            ...item,
-            id: createId(),
-            isRecurring: true,
-            isConfirmed: false,
-            confirmedAt: undefined,
-            appliedCardId: undefined,
-            appliedAmount: 0,
-          }))
+          .filter((item) => item.isRecurring !== false && isItemActiveForMonth(item, targetMonthKey))
+          .map((item) => {
+            const durationMonths = getEffectiveDurationMonths(item);
+            return normalizeIncome({
+              ...item,
+              id: createId(),
+              isRecurring: true,
+              isConfirmed: false,
+              confirmedAt: undefined,
+              appliedCardId: undefined,
+              appliedAmount: 0,
+              remainingMonths:
+                typeof durationMonths === 'number'
+                  ? getRemainingDurationForMonth(item, targetMonthKey)
+                  : item.remainingMonths,
+            });
+          })
       : [],
     subscriptions: sourceSubs
-      .filter((sub) => sub.isActive !== false)
-      .map((sub) => ({
-        ...sub,
-        id: createId(),
-        isCharged: false,
-        chargedAt: undefined,
-        appliedSourceType: undefined,
-        appliedCardId: undefined,
-        appliedAmount: 0,
-      })),
+      .filter((sub) => sub.isActive !== false && isItemActiveForMonth(sub, targetMonthKey))
+      .map((sub) => {
+        const durationMonths = getEffectiveDurationMonths(sub);
+        return normalizeSubscription({
+          ...sub,
+          id: createId(),
+          isCharged: false,
+          chargedAt: undefined,
+          appliedSourceType: undefined,
+          appliedCardId: undefined,
+          appliedAmount: 0,
+          remainingMonths:
+            typeof durationMonths === 'number'
+              ? getRemainingDurationForMonth(sub, targetMonthKey)
+              : sub.remainingMonths,
+        });
+      }),
     dailyExpenses: {},
     dailyBalances: {},
     cardSnapshots: {},
@@ -395,6 +539,26 @@ export async function loadAppState(): Promise<AppState> {
       savingsLogs: Array.isArray(parsed.savingsLogs) ? parsed.savingsLogs : [],
       goals: Array.isArray(parsed.goals) ? parsed.goals : [],
       history: Array.isArray(parsed.history) ? parsed.history.slice(0, 25) : [],
+      lowBalanceThreshold:
+        typeof parsed.lowBalanceThreshold === 'number' &&
+        Number.isFinite(parsed.lowBalanceThreshold) &&
+        parsed.lowBalanceThreshold >= 0
+          ? parsed.lowBalanceThreshold
+          : DEFAULT_LOW_BALANCE_THRESHOLD,
+      dailySpendableConfig:
+        parsed.dailySpendableConfig &&
+        typeof parsed.dailySpendableConfig.targetDay === 'number'
+          ? parsed.dailySpendableConfig
+          : undefined,
+      lastUsedExpenseCardId:
+        typeof parsed.lastUsedExpenseCardId === 'string'
+          ? parsed.lastUsedExpenseCardId
+          : undefined,
+      lastUsedExpenseSourceType:
+        parsed.lastUsedExpenseSourceType === 'credit' ||
+        parsed.lastUsedExpenseSourceType === 'debit'
+          ? parsed.lastUsedExpenseSourceType
+          : undefined,
     };
 
     return ensureMonthExists(hydrated, currentKey);
@@ -407,6 +571,12 @@ export async function saveAppState(state: AppState): Promise<void> {
   try {
     const compact: AppState = {
       ...state,
+      lowBalanceThreshold:
+        typeof state.lowBalanceThreshold === 'number' &&
+        Number.isFinite(state.lowBalanceThreshold) &&
+        state.lowBalanceThreshold >= 0
+          ? state.lowBalanceThreshold
+          : DEFAULT_LOW_BALANCE_THRESHOLD,
       history: (state.history ?? []).slice(0, 25),
     };
     await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(compact));

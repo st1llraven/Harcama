@@ -1,17 +1,22 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
-  KeyboardAvoidingView,
-  Modal,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
-import { COLORS, sharedStyles } from '../theme/styles';
+import {
+  FONT_FAMILY,
+  LIQUID_GLASS_WEB,
+  ThemeColors,
+  useAppTheme,
+} from '../theme/styles';
+import AppModal from './AppModal';
+import LiquidBackdrop from './LiquidBackdrop';
 import {
   CardInstallmentItem,
   CardItem,
@@ -32,6 +37,8 @@ import {
   parseDayOfMonth,
   WEEKDAYS_TR,
 } from '../utils/budgetUtils';
+
+const DEFAULT_LOW_BALANCE_ALERT_TRY = 4000;
 
 export function getCreditAvailableLimit(card: CardItem): number {
   if (card.kind !== 'credit') return 0;
@@ -77,6 +84,8 @@ function sanitizeNumericTyping(nextText: string, prevText: string): string {
 interface Props {
   month: MonthData;
   cards: CardItem[];
+  lowBalanceThreshold?: number;
+  privacyMode?: boolean;
   onUpdateCards: (cards: CardItem[], adjustmentNote?: string) => void;
   onPayCreditDebt: (
     creditCardId: string,
@@ -84,23 +93,37 @@ interface Props {
     sourceBankCardId?: string
   ) => void;
   onAddInstallment: (input: AddInstallmentInput) => void;
+  onUpdateInstallment?: (
+    creditCardId: string,
+    updated: CardInstallmentItem
+  ) => void;
   onDeleteInstallment: (creditCardId: string, installmentId: string) => void;
   onSaveSnapshot: (snapshot: DailyCardSnapshot) => void;
   onResetBaseline: () => void;
   onDeleteSnapshot: (dateKey: string) => void;
+  onQuickSyncTodayBalance?: () => void;
 }
 
 export default function CardsTab({
   month,
   cards,
+  lowBalanceThreshold = DEFAULT_LOW_BALANCE_ALERT_TRY,
+  privacyMode = false,
   onUpdateCards,
   onPayCreditDebt,
   onAddInstallment,
+  onUpdateInstallment,
   onDeleteInstallment,
   onSaveSnapshot,
   onResetBaseline,
   onDeleteSnapshot,
+  onQuickSyncTodayBalance,
 }: Props) {
+  const { colors: COLORS, sharedStyles, isDark } = useAppTheme();
+  const { width: windowWidth } = useWindowDimensions();
+  const carouselCardWidth = Math.min(312, Math.max(256, windowWidth - 56));
+  const styles = useMemo(() => createStyles(COLORS, isDark), [COLORS, isDark]);
+  const fmt = (val: number) => (privacyMode ? '•••• ₺' : formatTRY(val));
   const metrics = calculateMonthMetrics(month);
   const calendarCells = buildCalendarCells(month.monthKey);
   const todayKey = getTodayDateKey();
@@ -109,12 +132,17 @@ export default function CardsTab({
   const creditCards = cards.filter((c) => c.kind === 'credit');
 
   const totalBankBalance = bankCards.reduce((sum, c) => sum + c.balance, 0);
-  const totalCreditLimit = creditCards.reduce((sum, c) => sum + c.limit, 0);
   const totalCreditDebt = creditCards.reduce((sum, c) => sum + c.balance, 0);
   const totalRemainingCreditLimit = creditCards.reduce(
     (sum, c) => sum + getCreditAvailableLimit(c),
     0
   );
+
+  const effectiveThreshold =
+    typeof lowBalanceThreshold === 'number' && Number.isFinite(lowBalanceThreshold)
+      ? lowBalanceThreshold
+      : DEFAULT_LOW_BALANCE_ALERT_TRY;
+  const isBelowThreshold = totalBankBalance < effectiveThreshold;
 
   const anchor = month.baselineAnchor;
   const deviation = anchor
@@ -126,7 +154,16 @@ export default function CardsTab({
       ) / 100
     : 0;
 
-  // Kart ekle/düzenle modalı
+  // Taksit akordeon açık kart ID'leri
+  const [expandedInstallmentIds, setExpandedInstallmentIds] = useState<
+    Record<string, boolean>
+  >({});
+
+  const toggleInstallmentAccordion = (cardId: string) => {
+    setExpandedInstallmentIds((prev) => ({ ...prev, [cardId]: !prev[cardId] }));
+  };
+
+  // Kart ekle / düzenle modalı
   const [cardModalVisible, setCardModalVisible] = useState(false);
   const [editingCardId, setEditingCardId] = useState<string | null>(null);
   const [cardKind, setCardKind] = useState<CardKind>('debit');
@@ -137,8 +174,10 @@ export default function CardsTab({
   const [cardAvailableLimit, setCardAvailableLimit] = useState('');
   const [cardError, setCardError] = useState('');
 
-  // Kredi kartı taksit ekleme modalı
+  // Taksit ekleme / düzenleme modalı
   const [installmentCard, setInstallmentCard] = useState<CardItem | null>(null);
+  const [editingInstallment, setEditingInstallment] =
+    useState<CardInstallmentItem | null>(null);
   const [instTitle, setInstTitle] = useState('');
   const [instTotalAmount, setInstTotalAmount] = useState('');
   const [instCount, setInstCount] = useState('3');
@@ -147,13 +186,13 @@ export default function CardsTab({
   const [instChargeNow, setInstChargeNow] = useState(true);
   const [instError, setInstError] = useState('');
 
-  // Kredi kartı borç ödeme modalı
+  // Borç ödeme modalı
   const [payingCard, setPayingCard] = useState<CardItem | null>(null);
   const [payAmountInput, setPayAmountInput] = useState('');
   const [paySourceCardId, setPaySourceCardId] = useState<string | undefined>(undefined);
   const [payError, setPayError] = useState('');
 
-  // Takvim eşlenik günlük mutabakat modalı
+  // İlk bakiye / mutabakat modalı
   const [snapModalVisible, setSnapModalVisible] = useState(false);
   const [selectedDateKey, setSelectedDateKey] = useState<string>(
     `${month.monthKey}-01`
@@ -197,9 +236,7 @@ export default function CardsTab({
 
     if (!trimmed) {
       setCardError(
-        cardKind === 'credit'
-          ? 'Kredi kartı adını girin (örn. Bonus, Maximum).'
-          : 'Banka kartı veya hesap adını girin (örn. Ziraat).'
+        cardKind === 'credit' ? 'Kredi kartı adını girin.' : 'Banka/hesap adını girin.'
       );
       return;
     }
@@ -208,7 +245,7 @@ export default function CardsTab({
       return;
     }
     if (cardKind === 'credit' && limitMode === 'manual' && manualAvailVal === null) {
-      setCardError('Kalan limit için geçerli bir sayısal değer girin.');
+      setCardError('Kalan limit için geçerli bir değer girin.');
       return;
     }
 
@@ -229,6 +266,7 @@ export default function CardsTab({
       name: trimmed,
       kind: cardKind,
       balance: primaryVal,
+      paidDebtTotal: existingCard?.paidDebtTotal ?? 0,
       limit: finalLimit,
       limitMode,
       availableLimit: finalAvailable,
@@ -241,27 +279,38 @@ export default function CardsTab({
 
     onUpdateCards(
       nextCards,
-      editingCardId ? `${trimmed} kart ayarı güncellendi` : `${trimmed} kartı eklendi`
+      editingCardId ? `${trimmed} güncellendi` : `${trimmed} eklendi`
     );
     setCardModalVisible(false);
   };
 
   const handleDeleteCard = (card: CardItem) => {
-    confirmAction(
-      'Kartı Sil',
-      `"${card.name}" kartını listeden çıkarmak istiyor musun?`,
-      () => onUpdateCards(cards.filter((c) => c.id !== card.id), `${card.name} silindi`)
+    confirmAction('Kartı Sil', `"${card.name}" silinsin mi?`, () =>
+      onUpdateCards(cards.filter((c) => c.id !== card.id), `${card.name} silindi`)
     );
   };
 
   const openInstallmentModal = (card: CardItem) => {
     setInstallmentCard(card);
+    setEditingInstallment(null);
     setInstTitle('');
     setInstTotalAmount('');
     setInstCount('3');
     setInstMonthlyOverride('');
     setInstDay('1');
     setInstChargeNow(true);
+    setInstError('');
+  };
+
+  const openEditInstallmentModal = (card: CardItem, ins: CardInstallmentItem) => {
+    setInstallmentCard(card);
+    setEditingInstallment(ins);
+    setInstTitle(ins.title);
+    setInstTotalAmount(String(ins.totalAmount));
+    setInstCount(String(ins.installmentCount));
+    setInstMonthlyOverride(String(ins.monthlyAmount));
+    setInstDay(String(ins.billingDay));
+    setInstChargeNow(ins.isCurrentMonthCharged);
     setInstError('');
   };
 
@@ -275,7 +324,7 @@ export default function CardsTab({
       : null;
 
     if (totalAmt === null || totalAmt <= 0) {
-      setInstError('Toplam taksit tutarı sıfırdan büyük olmalı.');
+      setInstError('Toplam tutar sıfırdan büyük olmalı.');
       return;
     }
     if (countParsed === null || countParsed < 2) {
@@ -283,26 +332,64 @@ export default function CardsTab({
       return;
     }
     if (dayParsed === null) {
-      setInstError('Taksit günü 1 ile 31 arasında olmalı.');
+      setInstError('Taksit günü 1-31 arasında olmalı.');
       return;
     }
     if (
       instMonthlyOverride.trim() &&
       (overrideMonthly === null || overrideMonthly <= 0)
     ) {
-      setInstError('Aylık taksit tutarı geçerli bir sayı olmalı.');
+      setInstError('Geçerli bir aylık taksit tutarı girin.');
       return;
+    }
+
+    const monthlyToCheck = overrideMonthlyOrDefault(
+      totalAmt,
+      countParsed,
+      overrideMonthly
+    );
+    if (editingInstallment && onUpdateInstallment) {
+      const nextRemainingCount = Math.min(
+        countParsed,
+        editingInstallment.remainingCount
+      );
+      onUpdateInstallment(installmentCard.id, {
+        ...editingInstallment,
+        title: instTitle.trim() || `${countParsed} Taksit`,
+        totalAmount: totalAmt,
+        installmentCount: countParsed,
+        remainingCount: nextRemainingCount,
+        monthlyAmount: monthlyToCheck,
+        remainingAmount:
+          Math.round(monthlyToCheck * nextRemainingCount * 100) / 100,
+        billingDay: dayParsed,
+      });
+      setExpandedInstallmentIds((prev) => ({ ...prev, [installmentCard.id]: true }));
+      setInstallmentCard(null);
+      setEditingInstallment(null);
+      return;
+    }
+
+    if (instChargeNow) {
+      const avail = getCreditAvailableLimit(installmentCard);
+      if (monthlyToCheck > avail) {
+        setInstError(
+          `${installmentCard.name} kalan limiti yetersiz (${formatTRY(avail)}).`
+        );
+        return;
+      }
     }
 
     onAddInstallment({
       creditCardId: installmentCard.id,
-      title: instTitle.trim() || `${countParsed} Taksitli Harcama`,
+      title: instTitle.trim() || `${countParsed} Taksit`,
       totalAmount: totalAmt,
       installmentCount: countParsed,
       customMonthlyAmount: overrideMonthly ?? undefined,
       billingDay: dayParsed,
       chargeFirstInstallmentNow: instChargeNow,
     });
+    setExpandedInstallmentIds((prev) => ({ ...prev, [installmentCard.id]: true }));
     setInstallmentCard(null);
   };
 
@@ -317,14 +404,19 @@ export default function CardsTab({
     if (!payingCard) return;
     const amt = parseAmount(payAmountInput);
     if (amt === null || amt <= 0) {
-      setPayError('Sıfırdan büyük geçerli bir ödeme tutarı girin.');
+      setPayError('Geçerli bir tutar girin.');
       return;
     }
     if (amt > payingCard.balance) {
-      setPayError(
-        `Mevcut borçtan (${formatTRY(payingCard.balance)}) fazla ödeme giremezsin.`
-      );
+      setPayError(`Borçtan (${formatTRY(payingCard.balance)}) fazla girilemez.`);
       return;
+    }
+    if (paySourceCardId) {
+      const srcCard = bankCards.find((c) => c.id === paySourceCardId);
+      if (srcCard && amt > srcCard.balance) {
+        setPayError(`${srcCard.name} bakiyesi yetersiz (${formatTRY(srcCard.balance)}).`);
+        return;
+      }
     }
 
     onPayCreditDebt(payingCard.id, amt, paySourceCardId);
@@ -365,11 +457,11 @@ export default function CardsTab({
     const parsedLimit = parseAmount(snapLimitInput || '0');
 
     if (parsedBalance === null) {
-      setSnapError('Lütfen geçerli bir bakiye tutarı girin.');
+      setSnapError('Geçerli bir bakiye girin.');
       return;
     }
     if (parsedLimit === null) {
-      setSnapError('Lütfen geçerli bir limit tutarı girin.');
+      setSnapError('Geçerli bir limit girin.');
       return;
     }
 
@@ -396,18 +488,14 @@ export default function CardsTab({
 
   const handleDeleteCurrentSnapshot = () => {
     confirmAction(
-      'Mutabakat Kaydını Sil',
-      `${formatDateLabel(selectedDateKey)} tarihli kaydı silmek istiyor musun?`,
+      'Kaydı Sil',
+      `${formatDateLabel(selectedDateKey)} kaydı silinsin mi?`,
       () => {
         onDeleteSnapshot(selectedDateKey);
         setSnapModalVisible(false);
       }
     );
   };
-
-  const sortedSnapshots = Object.values(month.cardSnapshots).sort((a, b) =>
-    b.dateKey.localeCompare(a.dateKey)
-  );
 
   const isPositiveDeviation = deviation >= 0;
   const deviationBg = !anchor
@@ -432,96 +520,251 @@ export default function CardsTab({
     Math.round((previewTotal - previewDebt) * 100) / 100
   );
 
-  // Taksit modalı önizleme
   const instTotalParsed = parseAmount(instTotalAmount || '0') ?? 0;
   const instCountParsed = Math.max(1, parseDayOfMonth(instCount || '1') ?? 1);
   const instOverrideParsed = instMonthlyOverride.trim()
     ? parseAmount(instMonthlyOverride)
     : null;
-  const computedMonthly =
-    overrideMonthlyOrDefault(instTotalParsed, instCountParsed, instOverrideParsed);
+  const computedMonthly = overrideMonthlyOrDefault(
+    instTotalParsed,
+    instCountParsed,
+    instOverrideParsed
+  );
 
   return (
-    <ScrollView contentContainerStyle={sharedStyles.scrollContent}>
-      <View
-        style={[
-          sharedStyles.card,
-          {
-            backgroundColor: deviationBg,
-            borderColor: anchor ? 'transparent' : COLORS.border,
-          },
-        ]}
-      >
-        <View style={styles.sapmaHeader}>
-          <Text style={sharedStyles.sectionTitle}>Bakiye Sapma Kontrolü</Text>
-          <Text style={[styles.sapmaBadge, { color: deviationColor }]}>
-            {!anchor
-              ? 'Başlangıç Bekleniyor'
-              : deviation > 0
-              ? `+${formatTRY(deviation)}`
-              : formatTRY(deviation)}
-          </Text>
-        </View>
-
-        <Text style={styles.sapmaDesc}>
-          {!anchor
-            ? 'Ay ortasında başladığında ilk mevcut bakiye/kalan para kaydını gir; uygulama bunu başlangıç noktası kabul eder ve yapay sapma uyarısı vermez.'
-            : deviation > 0
-            ? 'Başlangıç noktasından bu yana kart bakiyen beklenenden fazla (+).'
-            : deviation < 0
-            ? 'Başlangıç noktasından bu yana kart bakiyen beklenenden düşük (-).'
-            : 'Başlangıç noktasından bu yana bakiyen ve kayıtlı hareketlerin uyumlu.'}
-        </Text>
-
-        <View style={styles.sapmaCompareRow}>
-          <Text style={styles.sapmaCompareText}>
-            Banka Bakiyesi: {formatTRY(totalBankBalance)}
-          </Text>
-          {anchor ? (
-            <Pressable onPress={onResetBaseline}>
-              <Text style={styles.reanchorText}>Referansı Bugüne Sıfırla</Text>
-            </Pressable>
-          ) : (
-            <Pressable onPress={() => openSnapshotModal()}>
-              <Text style={styles.reanchorText}>İlk Bakiyeyi Gir</Text>
-            </Pressable>
-          )}
+    <ScrollView
+      style={styles.pageScroll}
+      contentContainerStyle={styles.pageContent}
+      showsVerticalScrollIndicator={false}
+    >
+      {/* Seamless Liquid Glass Fade Özet Hero */}
+      <View style={styles.heroWrap}>
+        <LiquidBackdrop variant="compact" />
+        <View style={styles.heroInner}>
+          <View style={styles.summaryCol}>
+            <Text style={styles.summaryLabel} numberOfLines={1}>
+              Banka Toplamı
+            </Text>
+            <Text
+              style={[
+                styles.summaryVal,
+                isBelowThreshold && { color: COLORS.heroNegative },
+              ]}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.76}
+            >
+              {fmt(totalBankBalance)}
+            </Text>
+          </View>
+          <View style={styles.summaryDivider} />
+          <View style={styles.summaryCol}>
+            <Text style={styles.summaryLabel} numberOfLines={1}>
+              Kredi Borcu
+            </Text>
+            <Text
+              style={[styles.summaryVal, { color: COLORS.heroNegative }]}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.76}
+            >
+              {fmt(totalCreditDebt)}
+            </Text>
+          </View>
+          <View style={styles.summaryDivider} />
+          <View style={styles.summaryCol}>
+            <Text style={styles.summaryLabel} numberOfLines={1}>
+              Kalan Limit
+            </Text>
+            <Text
+              style={[styles.summaryVal, { color: COLORS.heroPositive }]}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.76}
+            >
+              {fmt(totalRemainingCreditLimit)}
+            </Text>
+          </View>
         </View>
       </View>
 
+      <View style={styles.bodyContainer}>
+        {/* Yatay Fiziksel Obsidian Cam Kart Destesi */}
+        {cards.length > 0 ? (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.carouselContent}
+            decelerationRate="fast"
+            snapToInterval={carouselCardWidth + 12}
+          >
+            {cards.map((card, idx) => {
+              const isCredit = card.kind === 'credit';
+              const availLimit = isCredit ? getCreditAvailableLimit(card) : 0;
+              const accentName = isCredit
+                ? 'sapphire'
+                : idx % 2 === 0
+                ? 'emerald'
+                : 'indigo';
+              return (
+                <Pressable
+                  key={card.id}
+                  style={({ pressed }) => [
+                    styles.physicalCard,
+                    { width: carouselCardWidth },
+                    pressed && { opacity: 0.92, transform: [{ scale: 0.985 }] },
+                  ]}
+                  onPress={() => openEditCard(card)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${card.name} kartını düzenle`}
+                >
+                  <LiquidBackdrop variant="card" accent={accentName} />
+                  <View style={styles.physicalCardTop}>
+                    <View style={styles.physicalChip}>
+                      <View style={styles.physicalChipLine} />
+                    </View>
+                    <View style={styles.physicalCardBadgeRow}>
+                      <Ionicons
+                        name="wifi-outline"
+                        size={15}
+                        color={COLORS.heroMuted}
+                        style={{ transform: [{ rotate: '90deg' }] }}
+                      />
+                      <Text style={styles.physicalCardBrand}>
+                        {isCredit ? 'KREDİ' : 'BANKA'}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <View style={styles.physicalCardMid}>
+                    <Text style={styles.physicalCardLabel}>
+                      {isCredit ? 'Kalan Limit' : 'Mevcut Bakiye'}
+                    </Text>
+                    <Text
+                      style={styles.physicalCardAmount}
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.76}
+                    >
+                      {fmt(isCredit ? availLimit : card.balance)}
+                    </Text>
+                  </View>
+
+                  <View style={styles.physicalCardBottom}>
+                    <View style={styles.flexShrink1}>
+                      <Text style={styles.physicalCardName} numberOfLines={1}>
+                        {card.name}
+                      </Text>
+                      <Text style={styles.physicalCardMeta} numberOfLines={1}>
+                        {isCredit
+                          ? `Borç ${fmt(card.balance)} · Limit ${fmt(card.limit)}`
+                          : '••••  Vadesiz Hesap'}
+                      </Text>
+                    </View>
+                    <Ionicons
+                      name="chevron-forward"
+                      size={16}
+                      color={COLORS.heroMuted}
+                    />
+                  </View>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        ) : null}
+
+        {/* Kompakt Sapma Rozeti + Tek Dokunuş Takvime İşle */}
+        <View style={styles.quickActionRow}>
+          <Pressable
+            style={({ pressed }) => [
+              styles.deviationPill,
+              { backgroundColor: deviationBg },
+              pressed && { opacity: 0.85, transform: [{ scale: 0.98 }] },
+            ]}
+            onPress={() => (anchor ? onResetBaseline() : openSnapshotModal())}
+          >
+            <Ionicons
+              name={anchor ? 'pulse-outline' : 'flag-outline'}
+              size={14}
+              color={deviationColor}
+            />
+            <Text
+              style={[styles.deviationPillText, { color: deviationColor }]}
+              numberOfLines={1}
+            >
+              {!anchor
+                ? 'Sapma: İlk Bakiyeyi Gir'
+                : `Sapma: ${deviation > 0 ? '+' : ''}${formatTRY(deviation)} · Sıfırla`}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            style={({ pressed }) => [
+              styles.syncTodayBtn,
+              pressed && { opacity: 0.85, transform: [{ scale: 0.97 }] },
+            ]}
+            onPress={() =>
+              onQuickSyncTodayBalance
+                ? onQuickSyncTodayBalance()
+                : openSnapshotModal()
+            }
+          >
+            <Ionicons name="calendar-outline" size={14} color={COLORS.primary} />
+            <Text style={styles.syncTodayBtnText} numberOfLines={1}>
+              Bugünü İşle
+            </Text>
+          </Pressable>
+        </View>
+
+      {/* Banka Hesapları / Kartları */}
       <View style={sharedStyles.card}>
         <View style={sharedStyles.sectionHeader}>
-          <View>
-            <Text style={sharedStyles.sectionTitle}>Banka Kartları / Hesaplar</Text>
-            <Text style={sharedStyles.rowSub}>
-              Toplam Bakiye: {formatTRY(totalBankBalance)}
-            </Text>
-          </View>
+          <Text style={[sharedStyles.sectionTitle, styles.flexShrink1]} numberOfLines={1}>
+            Banka Kartları / Hesaplar
+          </Text>
           <Pressable style={sharedStyles.addButton} onPress={() => openAddCard('debit')}>
             <Ionicons name="add" size={16} color={COLORS.primary} />
-            <Text style={sharedStyles.addButtonText}>Banka Kartı</Text>
+            <Text style={sharedStyles.addButtonText} numberOfLines={1}>
+              Ekle
+            </Text>
           </Pressable>
         </View>
 
         {bankCards.length === 0 ? (
-          <Text style={sharedStyles.emptyText}>
-            Henüz banka kartı eklenmedi. Gelir ve giderlerin eşleşeceği kartı ekleyebilirsin.
-          </Text>
+          <View style={styles.inlineEmptyRow}>
+            <Text style={sharedStyles.emptyText}>Henüz banka hesabı yok.</Text>
+            <Pressable
+              style={styles.inlineActionChip}
+              onPress={() => openAddCard('debit')}
+            >
+              <Text style={styles.inlineActionChipText}>+ Kart Ekle</Text>
+            </Pressable>
+          </View>
         ) : (
           bankCards.map((card) => (
             <View key={card.id} style={sharedStyles.rowItem}>
-              <Pressable style={{ flex: 1 }} onPress={() => openEditCard(card)}>
-                <Text style={sharedStyles.rowTitle}>{card.name}</Text>
-                <Text style={styles.cardBalanceText}>
-                  Bakiye: {formatTRY(card.balance)}
-                </Text>
+              <Pressable
+                style={[styles.cardRowLeft, styles.flexShrink1]}
+                onPress={() => openEditCard(card)}
+              >
+                <View style={styles.cardIconCircle}>
+                  <Ionicons name="card-outline" size={18} color={COLORS.primary} />
+                </View>
+                <View style={styles.flexShrink1}>
+                  <Text style={sharedStyles.rowTitle} numberOfLines={1}>
+                    {card.name}
+                  </Text>
+                  <Text style={styles.cardBalanceText} numberOfLines={1}>
+                    {formatTRY(card.balance)}
+                  </Text>
+                </View>
               </Pressable>
               <View style={styles.iconActions}>
                 <Pressable onPress={() => openEditCard(card)} hitSlop={8}>
-                  <Ionicons name="pencil-outline" size={18} color={COLORS.subtext} />
+                  <Ionicons name="pencil-outline" size={17} color={COLORS.subtext} />
                 </Pressable>
                 <Pressable onPress={() => handleDeleteCard(card)} hitSlop={8}>
-                  <Ionicons name="trash-outline" size={18} color={COLORS.red} />
+                  <Ionicons name="trash-outline" size={17} color={COLORS.subtext} />
                 </Pressable>
               </View>
             </View>
@@ -529,140 +772,209 @@ export default function CardsTab({
         )}
       </View>
 
-      {/* Kredi Kartları + Taksit Yönetimi */}
+      {/* Kredi Kartları */}
       <View style={sharedStyles.card}>
         <View style={sharedStyles.sectionHeader}>
-          <View>
-            <Text style={sharedStyles.sectionTitle}>Kredi Kartları</Text>
-            <Text style={sharedStyles.rowSub}>
-              Toplam Limit: {formatTRY(totalCreditLimit)} • Borç:{' '}
-              {formatTRY(totalCreditDebt)} • Kalan Limit:{' '}
-              {formatTRY(totalRemainingCreditLimit)}
-            </Text>
-          </View>
+          <Text style={[sharedStyles.sectionTitle, styles.flexShrink1]} numberOfLines={1}>
+            Kredi Kartları
+          </Text>
           <Pressable style={sharedStyles.addButton} onPress={() => openAddCard('credit')}>
             <Ionicons name="add" size={16} color={COLORS.primary} />
-            <Text style={sharedStyles.addButtonText}>Kredi Kartı</Text>
+            <Text style={sharedStyles.addButtonText} numberOfLines={1}>
+              Ekle
+            </Text>
           </Pressable>
         </View>
 
         {creditCards.length === 0 ? (
-          <Text style={sharedStyles.emptyText}>
-            Henüz kredi kartı eklenmedi. Limit, borç ve taksitleri buradan takip edebilirsin.
-          </Text>
+          <View style={styles.inlineEmptyRow}>
+            <Text style={sharedStyles.emptyText}>Henüz kredi kartı yok.</Text>
+            <Pressable
+              style={styles.inlineActionChip}
+              onPress={() => openAddCard('credit')}
+            >
+              <Text style={styles.inlineActionChipText}>+ Kart Ekle</Text>
+            </Pressable>
+          </View>
         ) : (
           creditCards.map((card) => {
             const availableLimit = getCreditAvailableLimit(card);
             const isManual = card.limitMode === 'manual';
             const cardInstallments = card.installments ?? [];
-            const monthlyInstallmentSum = cardInstallments.reduce(
-              (sum, ins) => sum + ins.monthlyAmount,
-              0
-            );
+            const isExpanded = Boolean(expandedInstallmentIds[card.id]);
+            const usageRatio =
+              card.limit > 0
+                ? Math.min(100, Math.max(0, (card.balance / card.limit) * 100))
+                : 0;
 
             return (
               <View key={card.id} style={styles.creditBlock}>
                 <View style={styles.creditTopRow}>
                   <Pressable
-                    style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 6 }}
+                    style={[styles.flexShrink1, styles.titleBadgeRow]}
                     onPress={() => openEditCard(card)}
                   >
-                    <Text style={sharedStyles.rowTitle}>{card.name}</Text>
+                    <View style={styles.cardIconCircle}>
+                      <Ionicons name="card" size={17} color={COLORS.primary} />
+                    </View>
+                    <Text style={sharedStyles.rowTitle} numberOfLines={1}>
+                      {card.name}
+                    </Text>
                     <View style={styles.modeTag}>
-                      <Text style={styles.modeTagText}>
-                        {isManual ? 'Manuel Limit' : 'Otomatik Limit'}
+                      <Text style={styles.modeTagText} numberOfLines={1}>
+                        {isManual ? 'Manuel' : 'Oto'}
                       </Text>
                     </View>
                   </Pressable>
                   <View style={styles.iconActions}>
                     <Pressable onPress={() => openEditCard(card)} hitSlop={8}>
-                      <Ionicons name="pencil-outline" size={18} color={COLORS.subtext} />
+                      <Ionicons name="pencil-outline" size={17} color={COLORS.subtext} />
                     </Pressable>
                     <Pressable onPress={() => handleDeleteCard(card)} hitSlop={8}>
-                      <Ionicons name="trash-outline" size={18} color={COLORS.red} />
+                      <Ionicons name="trash-outline" size={17} color={COLORS.subtext} />
                     </Pressable>
                   </View>
                 </View>
 
                 <View style={styles.creditStatsRow}>
                   <View style={styles.creditStatBox}>
-                    <Text style={styles.creditStatLabel}>Toplam Limit</Text>
-                    <Text style={styles.creditStatValue}>{formatTRY(card.limit)}</Text>
+                    <Text style={styles.creditStatLabel} numberOfLines={1}>
+                      Limit
+                    </Text>
+                    <Text style={styles.creditStatValue} numberOfLines={1}>
+                      {formatTRY(card.limit)}
+                    </Text>
                   </View>
                   <View style={styles.creditStatBox}>
-                    <Text style={styles.creditStatLabel}>Kart Borcu</Text>
-                    <Text style={[styles.creditStatValue, { color: COLORS.red }]}>
+                    <Text style={styles.creditStatLabel} numberOfLines={1}>
+                      Borç
+                    </Text>
+                    <Text style={[styles.creditStatValue, { color: COLORS.red }]} numberOfLines={1}>
                       {formatTRY(card.balance)}
                     </Text>
                   </View>
                   <View style={styles.creditStatBox}>
-                    <Text style={styles.creditStatLabel}>Kalan Limit</Text>
-                    <Text style={[styles.creditStatValue, { color: COLORS.green }]}>
+                    <Text style={styles.creditStatLabel} numberOfLines={1}>
+                      Kalan
+                    </Text>
+                    <Text style={[styles.creditStatValue, { color: COLORS.green }]} numberOfLines={1}>
                       {formatTRY(availableLimit)}
                     </Text>
                   </View>
                 </View>
 
-                <View style={styles.debtPayBar}>
-                  <Text style={styles.debtPayHint}>
-                    Aylık taksit yükü: {formatTRY(monthlyInstallmentSum)}
-                  </Text>
-                  <View style={styles.actionRowGroup}>
-                    <Pressable
-                      style={styles.installmentAddBtn}
-                      onPress={() => openInstallmentModal(card)}
-                    >
-                      <Ionicons name="layers-outline" size={13} color={COLORS.primary} />
-                      <Text style={styles.installmentAddBtnText}>Taksit Ekle</Text>
-                    </Pressable>
-                    <Pressable
-                      style={[
-                        styles.payDebtBtn,
-                        card.balance <= 0 && { opacity: 0.45 },
-                      ]}
-                      disabled={card.balance <= 0}
-                      onPress={() => openPayDebtModal(card)}
-                    >
-                      <Ionicons name="wallet-outline" size={13} color="#FFFFFF" />
-                      <Text style={styles.payDebtBtnText}>Borç Öde</Text>
-                    </Pressable>
-                  </View>
+                {/* İnce kullanım oranı barı */}
+                <View style={styles.usageTrack}>
+                  <View
+                    style={[
+                      styles.usageFill,
+                      {
+                        width: `${usageRatio}%`,
+                        backgroundColor:
+                          usageRatio >= 80
+                            ? COLORS.red
+                            : usageRatio >= 50
+                            ? COLORS.amber
+                            : COLORS.primary,
+                      },
+                    ]}
+                  />
                 </View>
 
-                {/* Bu Karttaki Taksit Listesi */}
-                {cardInstallments.length > 0 ? (
-                  <View style={styles.installmentListBox}>
-                    <Text style={styles.installmentListTitle}>
-                      Aktif Taksitler ({cardInstallments.length})
+                <View style={styles.cardBottomActions}>
+                  <Pressable
+                    style={({ pressed }) => [
+                      styles.installmentAccordionBtn,
+                      pressed && { opacity: 0.85, transform: [{ scale: 0.97 }] },
+                    ]}
+                    onPress={() => toggleInstallmentAccordion(card.id)}
+                  >
+                    <Ionicons
+                      name={isExpanded ? 'chevron-up' : 'layers-outline'}
+                      size={14}
+                      color={COLORS.primary}
+                    />
+                    <Text style={styles.installmentAccordionText} numberOfLines={1}>
+                      Taksitler ({cardInstallments.length})
                     </Text>
-                    {cardInstallments.map((ins: CardInstallmentItem) => (
-                      <View key={ins.id} style={styles.installmentRow}>
-                        <View style={{ flex: 1, paddingRight: 6 }}>
-                          <Text style={styles.installmentRowTitle}>{ins.title}</Text>
-                          <Text style={styles.installmentRowSub}>
-                            Aylık: {formatTRY(ins.monthlyAmount)} • Taksit:{' '}
-                            {ins.installmentCount - ins.remainingCount}/
-                            {ins.installmentCount} • Gün: {ins.billingDay}
-                          </Text>
+                  </Pressable>
+
+                  <Pressable
+                    style={({ pressed }) => [
+                      styles.payDebtBtn,
+                      card.balance <= 0 && { opacity: 0.45 },
+                      pressed && card.balance > 0 && { opacity: 0.88, transform: [{ scale: 0.97 }] },
+                    ]}
+                    disabled={card.balance <= 0}
+                    onPress={() => openPayDebtModal(card)}
+                  >
+                    <Ionicons name="wallet-outline" size={14} color={COLORS.ctaText} />
+                    <Text style={styles.payDebtBtnText} numberOfLines={1}>
+                      Borç Öde
+                    </Text>
+                  </Pressable>
+                </View>
+
+                {/* Akordeon Taksit Listesi */}
+                {isExpanded ? (
+                  <View style={styles.installmentListBox}>
+                    <View style={styles.installmentListHeader}>
+                      <Text style={styles.installmentListTitle}>
+                        Aktif Taksitler ({cardInstallments.length})
+                      </Text>
+                      <Pressable
+                        style={styles.inlineAddInstBtn}
+                        onPress={() => openInstallmentModal(card)}
+                      >
+                        <Ionicons name="add" size={14} color={COLORS.primary} />
+                        <Text style={styles.inlineAddInstText}>Taksit Ekle</Text>
+                      </Pressable>
+                    </View>
+
+                    {cardInstallments.length === 0 ? (
+                      <Text style={styles.emptyInstText}>Bu kartta taksit yok.</Text>
+                    ) : (
+                      cardInstallments.map((ins: CardInstallmentItem) => (
+                        <View key={ins.id} style={styles.installmentRow}>
+                          <Pressable
+                            style={[styles.flexShrink1, { paddingRight: 6 }]}
+                            onPress={() => openEditInstallmentModal(card, ins)}
+                          >
+                            <Text style={styles.installmentRowTitle} numberOfLines={1}>
+                              {ins.title}
+                            </Text>
+                            <Text style={styles.installmentRowSub} numberOfLines={1}>
+                              {formatTRY(ins.monthlyAmount)}/ay · Kalan {ins.remainingCount}/
+                              {ins.installmentCount} · {ins.billingDay}. gün
+                            </Text>
+                          </Pressable>
+                          <View style={styles.iconActions}>
+                            <Pressable
+                              onPress={() => openEditInstallmentModal(card, ins)}
+                              hitSlop={6}
+                              accessibilityRole="button"
+                              accessibilityLabel={`${ins.title} taksitini düzenle`}
+                            >
+                              <Ionicons name="pencil-outline" size={16} color={COLORS.subtext} />
+                            </Pressable>
+                            <Pressable
+                              onPress={() =>
+                                confirmAction(
+                                  'Taksiti Sil',
+                                  `"${ins.title}" silinsin mi?`,
+                                  () => onDeleteInstallment(card.id, ins.id)
+                                )
+                              }
+                              hitSlop={6}
+                              accessibilityRole="button"
+                              accessibilityLabel={`${ins.title} taksitini sil`}
+                            >
+                              <Ionicons name="trash-outline" size={16} color={COLORS.subtext} />
+                            </Pressable>
+                          </View>
                         </View>
-                        <Pressable
-                          onPress={() =>
-                            confirmAction(
-                              'Taksiti Sil',
-                              `"${ins.title}" taksit kaydı silinecek ve limit/borç etkisi geri alınacak. Onaylıyor musun?`,
-                              () => onDeleteInstallment(card.id, ins.id)
-                            )
-                          }
-                          hitSlop={6}
-                        >
-                          <Ionicons
-                            name="trash-outline"
-                            size={16}
-                            color={COLORS.red}
-                          />
-                        </Pressable>
-                      </View>
-                    ))}
+                      ))
+                    )}
                   </View>
                 ) : null}
               </View>
@@ -670,80 +982,22 @@ export default function CardsTab({
           })
         )}
       </View>
-
-      <View style={sharedStyles.card}>
-        <View style={sharedStyles.sectionHeader}>
-          <View style={{ flex: 1, paddingRight: 8 }}>
-            <Text style={sharedStyles.sectionTitle}>Günlük Kart Mutabakatı</Text>
-            <Text style={sharedStyles.rowSub}>
-              Kart ayarlamaları ve ödemeler gün kaydına otomatik düşer.
-            </Text>
-          </View>
-          <Pressable style={sharedStyles.addButton} onPress={() => openSnapshotModal()}>
-            <Ionicons name="calendar-outline" size={15} color={COLORS.primary} />
-            <Text style={sharedStyles.addButtonText}>Günü Kaydet</Text>
-          </Pressable>
-        </View>
-
-        {sortedSnapshots.length === 0 ? (
-          <Text style={sharedStyles.emptyText}>
-            Bu ay için henüz günlük kart kaydı alınmadı. Kart ayarı yaptığında veya "Günü Kaydet" dediğinde burada görünür.
-          </Text>
-        ) : (
-          sortedSnapshots.map((snap) => (
-            <View key={snap.dateKey} style={sharedStyles.rowItem}>
-              <Pressable
-                style={{ flex: 1 }}
-                onPress={() => openSnapshotModal(snap.dateKey)}
-              >
-                <Text style={sharedStyles.rowTitle}>
-                  {formatDateLabel(snap.dateKey)}
-                </Text>
-                <Text style={styles.snapBalanceHighlight}>
-                  Kalan / Bakiye: {formatTRY(snap.totalBalance)}
-                </Text>
-                <Text style={sharedStyles.rowSub}>
-                  Kalan Kredi Limiti: {formatTRY(snap.totalLimit)}
-                  {snap.note ? ` • ${snap.note}` : ''}
-                </Text>
-              </Pressable>
-              <View style={styles.iconActions}>
-                <Pressable onPress={() => openSnapshotModal(snap.dateKey)} hitSlop={8}>
-                  <Ionicons name="pencil-outline" size={18} color={COLORS.subtext} />
-                </Pressable>
-                <Pressable
-                  onPress={() =>
-                    confirmAction(
-                      'Mutabakat Kaydını Sil',
-                      `${formatDateLabel(snap.dateKey)} kaydını silmek istiyor musun?`,
-                      () => onDeleteSnapshot(snap.dateKey)
-                    )
-                  }
-                  hitSlop={8}
-                >
-                  <Ionicons name="trash-outline" size={18} color={COLORS.red} />
-                </Pressable>
-              </View>
-            </View>
-          ))
-        )}
       </View>
 
       {/* Kart Ekle / Düzenle Modalı */}
-      <Modal visible={cardModalVisible} transparent animationType="slide">
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-          style={sharedStyles.modalOverlay}
-        >
-          <View style={sharedStyles.modalSheet}>
+      <AppModal
+        visible={cardModalVisible}
+        onClose={() => setCardModalVisible(false)}
+      >
             <ScrollView keyboardShouldPersistTaps="handled">
               <Text style={sharedStyles.modalTitle}>
-                {editingCardId ? 'Kartı Güncelle' : 'Yeni Kart Ekle'}
+                {editingCardId ? 'Kartı Güncelle' : 'Yeni Kart'}
               </Text>
 
-              <View style={styles.kindSwitchRow}>
+              <View style={[styles.kindSwitchRow, editingCardId ? { opacity: 0.65 } : null]}>
                 <Pressable
                   style={[styles.kindBtn, cardKind === 'debit' && styles.kindBtnActive]}
+                  disabled={Boolean(editingCardId)}
                   onPress={() => setCardKind('debit')}
                 >
                   <Text
@@ -757,6 +1011,7 @@ export default function CardsTab({
                 </Pressable>
                 <Pressable
                   style={[styles.kindBtn, cardKind === 'credit' && styles.kindBtnActive]}
+                  disabled={Boolean(editingCardId)}
                   onPress={() => setCardKind('credit')}
                 >
                   <Text
@@ -773,19 +1028,46 @@ export default function CardsTab({
               <Text style={sharedStyles.label}>Kart Adı</Text>
               <TextInput
                 style={sharedStyles.input}
-                placeholder={
-                  cardKind === 'credit'
-                    ? 'Örn: Bonus, Maximum, World'
-                    : 'Örn: Ziraat Bankkart, Enpara'
-                }
+                placeholder={cardKind === 'credit' ? 'Örn: Bonus' : 'Örn: Ziraat'}
                 placeholderTextColor={COLORS.subtext}
                 value={cardName}
                 onChangeText={setCardName}
+                autoFocus={!editingCardId}
               />
 
               {cardKind === 'credit' ? (
                 <>
-                  <Text style={sharedStyles.label}>Kalan Limit Hesaplama Şekli</Text>
+                  <Text style={sharedStyles.label}>Toplam Limit (₺)</Text>
+                  <TextInput
+                    style={sharedStyles.input}
+                    placeholder="0"
+                    placeholderTextColor={COLORS.subtext}
+                    keyboardType="decimal-pad"
+                    value={cardLimit}
+                    onFocus={() => {
+                      if (cardLimit === '0') setCardLimit('');
+                    }}
+                    onChangeText={(txt) =>
+                      setCardLimit((prev) => sanitizeNumericTyping(txt, prev))
+                    }
+                  />
+
+                  <Text style={sharedStyles.label}>Güncel Borç (₺)</Text>
+                  <TextInput
+                    style={sharedStyles.input}
+                    placeholder="0"
+                    placeholderTextColor={COLORS.subtext}
+                    keyboardType="decimal-pad"
+                    value={cardBalanceOrDebt}
+                    onFocus={() => {
+                      if (cardBalanceOrDebt === '0') setCardBalanceOrDebt('');
+                    }}
+                    onChangeText={(txt) =>
+                      setCardBalanceOrDebt((prev) => sanitizeNumericTyping(txt, prev))
+                    }
+                  />
+
+                  <Text style={sharedStyles.label}>Limit Hesaplama</Text>
                   <View style={styles.kindSwitchRow}>
                     <Pressable
                       style={[
@@ -800,7 +1082,7 @@ export default function CardsTab({
                           limitMode === 'auto' && styles.modeSelectTextActive,
                         ]}
                       >
-                        Otomatik Hesapla
+                        Otomatik
                       </Text>
                     </Pressable>
                     <Pressable
@@ -821,49 +1103,19 @@ export default function CardsTab({
                           limitMode === 'manual' && styles.modeSelectTextActive,
                         ]}
                       >
-                        Ayrı Ayrı Gir
+                        Manuel
                       </Text>
                     </Pressable>
                   </View>
 
-                  <Text style={sharedStyles.label}>Toplam Kart Limiti (₺)</Text>
-                  <TextInput
-                    style={sharedStyles.input}
-                    placeholder="0"
-                    placeholderTextColor={COLORS.subtext}
-                    keyboardType="number-pad"
-                    value={cardLimit}
-                    onFocus={() => {
-                      if (cardLimit === '0') setCardLimit('');
-                    }}
-                    onChangeText={(txt) =>
-                      setCardLimit((prev) => sanitizeNumericTyping(txt, prev))
-                    }
-                  />
-
-                  <Text style={sharedStyles.label}>Güncel Kart Borcu (₺)</Text>
-                  <TextInput
-                    style={sharedStyles.input}
-                    placeholder="0"
-                    placeholderTextColor={COLORS.subtext}
-                    keyboardType="number-pad"
-                    value={cardBalanceOrDebt}
-                    onFocus={() => {
-                      if (cardBalanceOrDebt === '0') setCardBalanceOrDebt('');
-                    }}
-                    onChangeText={(txt) =>
-                      setCardBalanceOrDebt((prev) => sanitizeNumericTyping(txt, prev))
-                    }
-                  />
-
                   {limitMode === 'manual' ? (
                     <>
-                      <Text style={sharedStyles.label}>Kalan Kullanılabilir Limit (₺)</Text>
+                      <Text style={sharedStyles.label}>Kalan Limit (₺)</Text>
                       <TextInput
                         style={sharedStyles.input}
                         placeholder="0"
                         placeholderTextColor={COLORS.subtext}
-                        keyboardType="number-pad"
+                        keyboardType="decimal-pad"
                         value={cardAvailableLimit}
                         onFocus={() => {
                           if (cardAvailableLimit === '0') setCardAvailableLimit('');
@@ -875,9 +1127,7 @@ export default function CardsTab({
                     </>
                   ) : (
                     <View style={styles.autoPreviewBox}>
-                      <Text style={styles.autoPreviewLabel}>
-                        Otomatik Hesaplanan Kalan Limit:
-                      </Text>
+                      <Text style={styles.autoPreviewLabel}>Kalan Limit:</Text>
                       <Text style={styles.autoPreviewValue}>
                         {formatTRY(previewAutoAvailable)}
                       </Text>
@@ -886,13 +1136,14 @@ export default function CardsTab({
                 </>
               ) : (
                 <>
-                  <Text style={sharedStyles.label}>Güncel Kart Bakiyesi (₺)</Text>
+                  <Text style={sharedStyles.label}>Güncel Bakiye (₺)</Text>
                   <TextInput
                     style={sharedStyles.input}
                     placeholder="0"
                     placeholderTextColor={COLORS.subtext}
-                    keyboardType="number-pad"
+                    keyboardType="decimal-pad"
                     value={cardBalanceOrDebt}
+                    autoFocus={Boolean(editingCardId)}
                     onFocus={() => {
                       if (cardBalanceOrDebt === '0') setCardBalanceOrDebt('');
                     }}
@@ -917,38 +1168,27 @@ export default function CardsTab({
                 </Pressable>
               </View>
             </ScrollView>
-          </View>
-        </KeyboardAvoidingView>
-      </Modal>
+      </AppModal>
 
-      {/* Kredi Kartı Taksit Ekleme Modalı */}
-      <Modal visible={installmentCard !== null} transparent animationType="slide">
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-          style={sharedStyles.modalOverlay}
-        >
-          <View style={sharedStyles.modalSheet}>
+      {/* Taksit Ekleme Modalı */}
+      <AppModal
+        visible={installmentCard !== null}
+        onClose={() => setInstallmentCard(null)}
+      >
             <ScrollView keyboardShouldPersistTaps="handled">
-              <Text style={sharedStyles.modalTitle}>
-                {installmentCard?.name} — Taksit Ekle
+              <Text style={sharedStyles.modalTitle} numberOfLines={1}>
+                {installmentCard?.name} ·{' '}
+                {editingInstallment ? 'Taksiti Düzenle' : 'Taksit Ekle'}
               </Text>
-
-              <Text style={sharedStyles.label}>Harcama / Taksit Başlığı</Text>
-              <TextInput
-                style={sharedStyles.input}
-                placeholder="Örn: Telefon, Beyaz Eşya, Giyim"
-                placeholderTextColor={COLORS.subtext}
-                value={instTitle}
-                onChangeText={setInstTitle}
-              />
 
               <Text style={sharedStyles.label}>Toplam Tutar (₺)</Text>
               <TextInput
                 style={sharedStyles.input}
                 placeholder="0"
                 placeholderTextColor={COLORS.subtext}
-                keyboardType="number-pad"
+                keyboardType="decimal-pad"
                 value={instTotalAmount}
+                autoFocus
                 onFocus={() => {
                   if (instTotalAmount === '0') setInstTotalAmount('');
                 }}
@@ -957,29 +1197,57 @@ export default function CardsTab({
                 }
               />
 
-              <Text style={sharedStyles.label}>Taksit Sayısı (Ay)</Text>
+              <Text style={sharedStyles.label}>Başlık</Text>
               <TextInput
                 style={sharedStyles.input}
-                placeholder="3"
+                placeholder="Örn: Kulaklık"
                 placeholderTextColor={COLORS.subtext}
-                keyboardType="number-pad"
-                value={instCount}
-                onFocus={() => {
-                  if (instCount === '0') setInstCount('');
-                }}
-                onChangeText={(txt) =>
-                  setInstCount((prev) => sanitizeNumericTyping(txt, prev))
-                }
+                value={instTitle}
+                onChangeText={setInstTitle}
               />
 
-              <Text style={sharedStyles.label}>
-                Aylık Taksit Tutarı (₺) — Boş bırakılırsa otomatik bölünür
-              </Text>
+              <View style={styles.twoColRow}>
+                <View style={styles.flexShrink1}>
+                  <Text style={sharedStyles.label}>Taksit (Ay)</Text>
+                  <TextInput
+                    style={sharedStyles.input}
+                    placeholder="3"
+                    placeholderTextColor={COLORS.subtext}
+                    keyboardType="number-pad"
+                    value={instCount}
+                    onFocus={() => {
+                      if (instCount === '0') setInstCount('');
+                    }}
+                    onChangeText={(txt) =>
+                      setInstCount((prev) => sanitizeNumericTyping(txt, prev))
+                    }
+                  />
+                </View>
+
+                <View style={styles.flexShrink1}>
+                  <Text style={sharedStyles.label}>Gün (1-31)</Text>
+                  <TextInput
+                    style={sharedStyles.input}
+                    placeholder="1"
+                    placeholderTextColor={COLORS.subtext}
+                    keyboardType="number-pad"
+                    value={instDay}
+                    onFocus={() => {
+                      if (instDay === '0') setInstDay('');
+                    }}
+                    onChangeText={(txt) =>
+                      setInstDay((prev) => sanitizeNumericTyping(txt, prev))
+                    }
+                  />
+                </View>
+              </View>
+
+              <Text style={sharedStyles.label}>Aylık Tutar (Opsiyonel)</Text>
               <TextInput
                 style={sharedStyles.input}
                 placeholder={String(computedMonthly)}
                 placeholderTextColor={COLORS.subtext}
-                keyboardType="number-pad"
+                keyboardType="decimal-pad"
                 value={instMonthlyOverride}
                 onFocus={() => {
                   if (instMonthlyOverride === '0') setInstMonthlyOverride('');
@@ -989,47 +1257,34 @@ export default function CardsTab({
                 }
               />
 
-              <Text style={sharedStyles.label}>Aylık Taksit Günü (1 - 31)</Text>
-              <TextInput
-                style={sharedStyles.input}
-                placeholder="1"
-                placeholderTextColor={COLORS.subtext}
-                keyboardType="number-pad"
-                value={instDay}
-                onFocus={() => {
-                  if (instDay === '0') setInstDay('');
-                }}
-                onChangeText={(txt) =>
-                  setInstDay((prev) => sanitizeNumericTyping(txt, prev))
-                }
-              />
-
               <View style={styles.autoPreviewBox}>
-                <Text style={styles.autoPreviewLabel}>Hesaplanan Aylık Taksit:</Text>
+                <Text style={styles.autoPreviewLabel}>Aylık Taksit:</Text>
                 <Text style={styles.autoPreviewValue}>{formatTRY(computedMonthly)}</Text>
               </View>
 
-              <View style={styles.instChargeSwitchRow}>
-                <Text style={styles.debtPayHint}>
-                  Açık ise aylık taksit tutarı kadar limit ve borç anlık ayarlanır.
-                </Text>
-                <Pressable
-                  style={[
-                    styles.miniToggleBtn,
-                    instChargeNow && styles.miniToggleBtnActive,
-                  ]}
-                  onPress={() => setInstChargeNow((v) => !v)}
-                >
-                  <Text
-                    style={[
-                      styles.miniToggleText,
-                      instChargeNow && { color: '#FFFFFF' },
-                    ]}
-                  >
-                    {instChargeNow ? 'Limite İşle: Açık' : 'Limite İşle: Kapalı'}
+              {!editingInstallment ? (
+                <View style={styles.instChargeSwitchRow}>
+                  <Text style={[styles.debtPayHint, styles.flexShrink1]} numberOfLines={1}>
+                    Limite anlık işlensin mi?
                   </Text>
-                </Pressable>
-              </View>
+                  <Pressable
+                    style={[
+                      styles.miniToggleBtn,
+                      instChargeNow && styles.miniToggleBtnActive,
+                    ]}
+                    onPress={() => setInstChargeNow((v) => !v)}
+                  >
+                    <Text
+                      style={[
+                        styles.miniToggleText,
+                        instChargeNow && { color: '#FFFFFF' },
+                      ]}
+                    >
+                      {instChargeNow ? 'Açık' : 'Kapalı'}
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : null}
 
               {instError ? <Text style={sharedStyles.errorText}>{instError}</Text> : null}
 
@@ -1044,38 +1299,34 @@ export default function CardsTab({
                   style={sharedStyles.btnPrimary}
                   onPress={handleConfirmInstallment}
                 >
-                  <Text style={sharedStyles.btnPrimaryText}>Taksiti Kaydet</Text>
+                  <Text style={sharedStyles.btnPrimaryText}>Kaydet</Text>
                 </Pressable>
               </View>
             </ScrollView>
-          </View>
-        </KeyboardAvoidingView>
-      </Modal>
+      </AppModal>
 
-      {/* Kredi Kartı Borç Ödeme Modalı */}
-      <Modal visible={payingCard !== null} transparent animationType="slide">
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-          style={sharedStyles.modalOverlay}
-        >
-          <View style={sharedStyles.modalSheet}>
+      {/* Borç Öde Modalı */}
+      <AppModal
+        visible={payingCard !== null}
+        onClose={() => setPayingCard(null)}
+      >
             <ScrollView keyboardShouldPersistTaps="handled">
-              <Text style={sharedStyles.modalTitle}>
-                {payingCard?.name} — Borç Öde
+              <Text style={sharedStyles.modalTitle} numberOfLines={1}>
+                {payingCard?.name} · Borç Öde
               </Text>
               {payingCard ? (
-                <Text style={sharedStyles.rowSub}>
-                  Mevcut Borç: {formatTRY(payingCard.balance)} • Kalan Limit:{' '}
+                <Text style={sharedStyles.rowSub} numberOfLines={1}>
+                  Borç {formatTRY(payingCard.balance)} · Limit{' '}
                   {formatTRY(getCreditAvailableLimit(payingCard))}
                 </Text>
               ) : null}
 
-              <Text style={sharedStyles.label}>Ödenecek Borç Tutarı (₺)</Text>
+              <Text style={sharedStyles.label}>Ödeme Tutarı (₺)</Text>
               <TextInput
                 style={sharedStyles.input}
                 placeholder="0"
                 placeholderTextColor={COLORS.subtext}
-                keyboardType="number-pad"
+                keyboardType="decimal-pad"
                 value={payAmountInput}
                 onFocus={() => {
                   if (payAmountInput === '0') setPayAmountInput('');
@@ -1088,9 +1339,7 @@ export default function CardsTab({
 
               {bankCards.length > 0 ? (
                 <>
-                  <Text style={sharedStyles.label}>
-                    Ödeme Hangi Banka Kartından Düşsün? (Opsiyonel)
-                  </Text>
+                  <Text style={sharedStyles.label}>Banka Kartı (Opsiyonel)</Text>
                   <View style={styles.cardChipsWrap}>
                     <Pressable
                       style={[
@@ -1105,7 +1354,7 @@ export default function CardsTab({
                           !paySourceCardId && styles.cardChipTextActive,
                         ]}
                       >
-                        Banka Kartından Düşme
+                        Karttan Düşme
                       </Text>
                     </Pressable>
                     {bankCards.map((bc) => {
@@ -1144,28 +1393,20 @@ export default function CardsTab({
                   style={sharedStyles.btnPrimary}
                   onPress={handleConfirmDebtPayment}
                 >
-                  <Text style={sharedStyles.btnPrimaryText}>Ödemeyi Onayla</Text>
+                  <Text style={sharedStyles.btnPrimaryText}>Onayla</Text>
                 </Pressable>
               </View>
             </ScrollView>
-          </View>
-        </KeyboardAvoidingView>
-      </Modal>
+      </AppModal>
 
-      {/* Takvim Seçicili Günlük Mutabakat Modalı */}
-      <Modal visible={snapModalVisible} transparent animationType="slide">
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-          style={sharedStyles.modalOverlay}
-        >
-          <View style={sharedStyles.modalSheet}>
+      {/* İlk Bakiye / Takvime Kayıt Modalı */}
+      <AppModal
+        visible={snapModalVisible}
+        onClose={() => setSnapModalVisible(false)}
+      >
             <ScrollView keyboardShouldPersistTaps="handled">
-              <Text style={sharedStyles.modalTitle}>
-                Günlük Kart & Kalan Para Kaydı
-              </Text>
-              <Text style={sharedStyles.rowSub}>
-                Seçili Gün: {formatDateLabel(selectedDateKey)}
-              </Text>
+              <Text style={sharedStyles.modalTitle}>Referans Bakiye Kaydı</Text>
+              <Text style={sharedStyles.rowSub}>{formatDateLabel(selectedDateKey)}</Text>
 
               <View style={styles.miniCalBox}>
                 <View style={styles.weekRow}>
@@ -1223,12 +1464,12 @@ export default function CardsTab({
                 </View>
               </View>
 
-              <Text style={sharedStyles.label}>Kalan / Güncel Bakiye (₺)</Text>
+              <Text style={sharedStyles.label}>Banka Bakiyesi (₺)</Text>
               <TextInput
                 style={sharedStyles.input}
                 placeholder="0"
                 placeholderTextColor={COLORS.subtext}
-                keyboardType="number-pad"
+                keyboardType="decimal-pad"
                 value={snapBalanceInput}
                 onFocus={() => {
                   if (snapBalanceInput === '0') setSnapBalanceInput('');
@@ -1238,27 +1479,12 @@ export default function CardsTab({
                 }
               />
 
-              {bankCards.length > 0 ? (
-                <Pressable
-                  style={styles.fillCardsBtn}
-                  onPress={() => {
-                    setSnapBalanceInput(String(totalBankBalance));
-                    setSnapLimitInput(String(totalRemainingCreditLimit));
-                  }}
-                >
-                  <Ionicons name="card-outline" size={14} color={COLORS.primary} />
-                  <Text style={styles.fillCardsBtnText}>
-                    Banka kartları toplamını yaz ({formatTRY(totalBankBalance)})
-                  </Text>
-                </Pressable>
-              ) : null}
-
-              <Text style={sharedStyles.label}>Kalan Kredi Limiti Toplamı (₺)</Text>
+              <Text style={sharedStyles.label}>Kalan Kredi Limiti (₺)</Text>
               <TextInput
                 style={sharedStyles.input}
                 placeholder="0"
                 placeholderTextColor={COLORS.subtext}
-                keyboardType="number-pad"
+                keyboardType="decimal-pad"
                 value={snapLimitInput}
                 onFocus={() => {
                   if (snapLimitInput === '0') setSnapLimitInput('');
@@ -1271,7 +1497,7 @@ export default function CardsTab({
               <Text style={sharedStyles.label}>Not (Opsiyonel)</Text>
               <TextInput
                 style={sharedStyles.input}
-                placeholder="Örn: İlk bakiye kaydı"
+                placeholder="Kısa not"
                 placeholderTextColor={COLORS.subtext}
                 value={snapNote}
                 onChangeText={setSnapNote}
@@ -1287,7 +1513,7 @@ export default function CardsTab({
                   <Text style={sharedStyles.btnSecondaryText}>İptal</Text>
                 </Pressable>
                 <Pressable style={sharedStyles.btnPrimary} onPress={handleSaveSnapshot}>
-                  <Text style={sharedStyles.btnPrimaryText}>Takvime Kaydet</Text>
+                  <Text style={sharedStyles.btnPrimaryText}>Kaydet</Text>
                 </Pressable>
               </View>
 
@@ -1296,13 +1522,11 @@ export default function CardsTab({
                   style={sharedStyles.btnDangerOutline}
                   onPress={handleDeleteCurrentSnapshot}
                 >
-                  <Text style={sharedStyles.btnDangerText}>Bu Günün Kaydını Sil</Text>
+                  <Text style={sharedStyles.btnDangerText}>Kaydı Sil</Text>
                 </Pressable>
               ) : null}
             </ScrollView>
-          </View>
-        </KeyboardAvoidingView>
-      </Modal>
+      </AppModal>
     </ScrollView>
   );
 }
@@ -1319,61 +1543,175 @@ function overrideMonthlyOrDefault(
   return Math.round((totalAmount / installmentCount) * 100) / 100;
 }
 
-const styles = StyleSheet.create({
-  sapmaHeader: {
+const createStyles = (COLORS: ThemeColors, isDark: boolean) =>
+  StyleSheet.create({
+  flexShrink1: {
+    flexShrink: 1,
+    minWidth: 0,
+    flex: 1,
+  },
+  twoColRow: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
+    gap: 8,
+  },
+  pageScroll: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+  },
+  pageContent: {
+    paddingBottom: 104,
+  },
+  bodyContainer: {
+    width: '100%',
+    maxWidth: 680,
+    alignSelf: 'center',
+    padding: 16,
+    gap: 16,
+  },
+  heroWrap: {
+    backgroundColor: COLORS.heroBg,
+    paddingHorizontal: 18,
+    paddingTop: 10,
+    paddingBottom: 22,
+    borderBottomLeftRadius: 32,
+    borderBottomRightRadius: 32,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.heroGlassBorder,
+    alignItems: 'center',
+    overflow: 'hidden',
+  },
+  heroInner: {
+    width: '100%',
+    maxWidth: 644,
+    flexDirection: 'row',
     alignItems: 'center',
   },
-  sapmaBadge: {
-    fontSize: 16,
+  summaryCol: {
+    flex: 1,
+    minWidth: 0,
+    alignItems: 'center',
+  },
+  summaryDivider: {
+    width: 1,
+    height: 30,
+    backgroundColor: COLORS.heroDivider,
+  },
+  summaryLabel: {
+    fontFamily: FONT_FAMILY,
+    color: COLORS.heroSubtext,
+    fontSize: 11,
+    fontWeight: '600',
+    letterSpacing: 0.4,
+    textTransform: 'uppercase',
+  },
+  summaryVal: {
+    fontFamily: FONT_FAMILY,
+    color: COLORS.heroText,
+    fontSize: 18,
     fontWeight: '800',
+    letterSpacing: -0.5,
+    fontVariant: ['tabular-nums'],
+    marginTop: 4,
   },
-  sapmaDesc: {
-    fontSize: 12,
-    color: COLORS.text,
-    marginTop: 6,
-  },
-  sapmaCompareRow: {
+  quickActionRow: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
-    marginTop: 10,
-    paddingTop: 8,
-    borderTopWidth: 1,
-    borderTopColor: 'rgba(17,24,39,0.08)',
+    gap: 8,
   },
-  sapmaCompareText: {
+  deviationPill: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 999,
+  },
+  deviationPillText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  syncTodayBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 999,
+    backgroundColor: COLORS.primarySoft,
+    flexShrink: 0,
+  },
+  syncTodayBtnText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    color: COLORS.primary,
+  },
+  inlineEmptyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingVertical: 4,
+  },
+  inlineActionChip: {
+    backgroundColor: COLORS.primarySoft,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+    flexShrink: 0,
+  },
+  inlineActionChipText: {
     fontSize: 12,
     fontWeight: '600',
-    color: COLORS.subtext,
-  },
-  reanchorText: {
-    fontSize: 12,
-    fontWeight: '700',
     color: COLORS.primary,
+  },
+  cardRowLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingRight: 8,
+  },
+  cardIconCircle: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: COLORS.primarySoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 10,
+    flexShrink: 0,
+  },
+  titleBadgeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexWrap: 'wrap',
   },
   cardBalanceText: {
-    fontSize: 14,
-    fontWeight: '700',
+    fontSize: 14.5,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
     color: COLORS.primary,
-    marginTop: 3,
+    marginTop: 2,
   },
   iconActions: {
     flexDirection: 'row',
     gap: 14,
     alignItems: 'center',
+    flexShrink: 0,
   },
   creditBlock: {
-    paddingTop: 12,
-    marginTop: 10,
-    borderTopWidth: 1,
+    paddingTop: 14,
+    marginTop: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: COLORS.border,
   },
   creditTopRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 8,
   },
   modeTag: {
     backgroundColor: COLORS.primarySoft,
@@ -1393,96 +1731,229 @@ const styles = StyleSheet.create({
   },
   creditStatBox: {
     flex: 1,
+    minWidth: 0,
     backgroundColor: COLORS.neutralSoft,
-    borderRadius: 10,
-    padding: 8,
+    borderRadius: 14,
+    padding: 11,
   },
   creditStatLabel: {
-    fontSize: 10,
+    fontSize: 11,
     color: COLORS.subtext,
-    fontWeight: '600',
+    fontWeight: '500',
   },
   creditStatValue: {
-    fontSize: 13,
-    fontWeight: '800',
+    fontFamily: FONT_FAMILY,
+    fontSize: 15,
+    fontWeight: '700',
+    letterSpacing: -0.3,
+    fontVariant: ['tabular-nums'],
     color: COLORS.text,
-    marginTop: 2,
+    marginTop: 3,
   },
-  debtPayBar: {
+  usageTrack: {
+    height: 5,
+    borderRadius: 999,
+    backgroundColor: COLORS.neutralSoft,
+    overflow: 'hidden',
+    marginTop: 10,
+  },
+  usageFill: {
+    height: '100%',
+    borderRadius: 999,
+  },
+  cardBottomActions: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginTop: 10,
-    gap: 8,
-    flexWrap: 'wrap',
+    gap: 10,
+    marginTop: 12,
   },
-  debtPayHint: {
+  installmentAccordionBtn: {
     flex: 1,
-    fontSize: 11,
-    color: COLORS.subtext,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    backgroundColor: COLORS.neutralSoft,
+    paddingVertical: 10,
+    borderRadius: 999,
   },
-  actionRowGroup: {
+  installmentAccordionText: {
+    fontFamily: FONT_FAMILY,
+    color: COLORS.text,
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  payDebtBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    backgroundColor: COLORS.ctaBg,
+    paddingVertical: 10,
+    borderRadius: 999,
+  },
+  payDebtBtnText: {
+    color: COLORS.ctaText,
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  carouselContent: {
+    gap: 12,
+    paddingVertical: 2,
+  },
+  physicalCard: {
+    width: 286,
+    height: 174,
+    borderRadius: 24,
+    backgroundColor: isDark
+      ? 'rgba(14, 23, 43, 0.84)'
+      : 'rgba(255, 255, 255, 0.92)',
+    borderWidth: 1,
+    borderColor: COLORS.heroGlassBorder,
+    borderTopColor: isDark
+      ? 'rgba(255, 255, 255, 0.30)'
+      : 'rgba(255, 255, 255, 1)',
+    padding: 18,
+    justifyContent: 'space-between',
+    overflow: 'hidden',
+    shadowColor: isDark ? '#000000' : '#0F172A',
+    shadowOpacity: isDark ? 0.42 : 0.08,
+    shadowRadius: 20,
+    shadowOffset: { width: 0, height: 10 },
+    elevation: isDark ? 6 : 3,
+    ...LIQUID_GLASS_WEB,
+  },
+  physicalCardTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  physicalChip: {
+    width: 34,
+    height: 24,
+    borderRadius: 6,
+    backgroundColor: isDark
+      ? 'rgba(255, 255, 255, 0.18)'
+      : 'rgba(15, 23, 42, 0.08)',
+    borderWidth: 1,
+    borderColor: isDark
+      ? 'rgba(255, 255, 255, 0.28)'
+      : 'rgba(15, 23, 42, 0.14)',
+    justifyContent: 'center',
+    paddingHorizontal: 5,
+  },
+  physicalChipLine: {
+    height: 1,
+    backgroundColor: isDark
+      ? 'rgba(255, 255, 255, 0.35)'
+      : 'rgba(15, 23, 42, 0.18)',
+  },
+  physicalCardBadgeRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
   },
-  installmentAddBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: COLORS.primarySoft,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    borderRadius: 9,
-  },
-  installmentAddBtnText: {
-    color: COLORS.primary,
+  physicalCardBrand: {
+    fontFamily: FONT_FAMILY,
+    color: COLORS.heroSubtext,
     fontSize: 12,
     fontWeight: '700',
+    letterSpacing: 1.2,
   },
-  payDebtBtn: {
+  physicalCardMid: {
+    marginTop: 4,
+  },
+  physicalCardLabel: {
+    fontFamily: FONT_FAMILY,
+    color: COLORS.heroMuted,
+    fontSize: 11,
+    fontWeight: '500',
+  },
+  physicalCardAmount: {
+    fontFamily: FONT_FAMILY,
+    color: COLORS.heroText,
+    fontSize: 28,
+    fontWeight: '800',
+    letterSpacing: -0.9,
+    fontVariant: ['tabular-nums'],
+    marginTop: 2,
+  },
+  physicalCardBottom: {
     flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: COLORS.primary,
-    paddingHorizontal: 11,
-    paddingVertical: 7,
-    borderRadius: 9,
+    alignItems: 'flex-end',
+    justifyContent: 'space-between',
+    gap: 8,
   },
-  payDebtBtnText: {
-    color: '#FFFFFF',
-    fontSize: 12,
-    fontWeight: '700',
+  physicalCardName: {
+    fontFamily: FONT_FAMILY,
+    color: COLORS.heroText,
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  physicalCardMeta: {
+    fontFamily: FONT_FAMILY,
+    color: COLORS.heroMuted,
+    fontSize: 11,
+    marginTop: 2,
   },
   installmentListBox: {
-    marginTop: 10,
+    marginTop: 12,
     backgroundColor: COLORS.neutralSoft,
-    borderRadius: 10,
-    padding: 9,
-    borderWidth: 1,
-    borderColor: COLORS.border,
+    borderRadius: 16,
+    padding: 12,
+  },
+  installmentListHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 8,
   },
   installmentListTitle: {
-    fontSize: 11,
-    fontWeight: '800',
+    fontSize: 12,
+    fontWeight: '600',
     color: COLORS.text,
-    marginBottom: 4,
+  },
+  inlineAddInstBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    backgroundColor: COLORS.primarySoft,
+  },
+  inlineAddInstText: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    color: COLORS.primary,
+  },
+  emptyInstText: {
+    fontSize: 12,
+    color: COLORS.subtext,
+    paddingVertical: 4,
   },
   installmentRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingVertical: 5,
-    borderTopWidth: 1,
+    paddingVertical: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: COLORS.border,
+    gap: 8,
   },
   installmentRowTitle: {
-    fontSize: 12,
-    fontWeight: '700',
+    fontSize: 13,
+    fontWeight: '600',
     color: COLORS.text,
   },
   installmentRowSub: {
     fontSize: 11,
+    color: COLORS.subtext,
+  },
+  debtPayHint: {
+    fontSize: 12,
     color: COLORS.subtext,
   },
   instChargeSwitchRow: {
@@ -1499,6 +1970,7 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.neutralSoft,
     borderWidth: 1,
     borderColor: COLORS.border,
+    flexShrink: 0,
   },
   miniToggleBtnActive: {
     backgroundColor: COLORS.green,
@@ -1508,12 +1980,6 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '700',
     color: COLORS.text,
-  },
-  snapBalanceHighlight: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: COLORS.primary,
-    marginTop: 2,
   },
   kindSwitchRow: {
     flexDirection: 'row',
@@ -1654,21 +2120,5 @@ const styles = StyleSheet.create({
     height: 4,
     borderRadius: 2,
     marginTop: 1,
-  },
-  fillCardsBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    alignSelf: 'flex-start',
-    marginTop: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 8,
-    backgroundColor: COLORS.primarySoft,
-  },
-  fillCardsBtnText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: COLORS.primary,
   },
 });
