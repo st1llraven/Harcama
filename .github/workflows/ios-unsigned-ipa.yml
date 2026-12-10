@@ -9,9 +9,14 @@ on:
 
 jobs:
   build-ipa:
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
 
     steps:
+      - name: Check Xcode & Swift Version
+        run: |
+          xcodebuild -version
+          swift --version
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
