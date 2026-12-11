@@ -11,6 +11,7 @@ import {
 } from 'react-native';
 import {
   FONT_FAMILY,
+  fontWeightStyle,
   LIQUID_GLASS_WEB,
   ThemeColors,
   useAppTheme,
@@ -395,14 +396,17 @@ export default function CardsTab({
 
   const openPayDebtModal = (card: CardItem) => {
     setPayingCard(card);
-    setPayAmountInput(card.balance > 0 ? String(card.balance) : '');
+    setPayAmountInput('');
     setPaySourceCardId(bankCards[0]?.id);
     setPayError('');
   };
 
   const handleConfirmDebtPayment = () => {
     if (!payingCard) return;
-    const amt = parseAmount(payAmountInput);
+    const amt =
+      payAmountInput.trim() === ''
+        ? payingCard.balance
+        : parseAmount(payAmountInput);
     if (amt === null || amt <= 0) {
       setPayError('Geçerli bir tutar girin.');
       return;
@@ -694,6 +698,8 @@ export default function CardsTab({
             >
               {!anchor
                 ? 'Sapma: İlk Bakiyeyi Gir'
+                : privacyMode
+                ? 'Sapma: •••• ₺ · Sıfırla'
                 : `Sapma: ${deviation > 0 ? '+' : ''}${formatTRY(deviation)} · Sıfırla`}
             </Text>
           </Pressable>
@@ -755,7 +761,7 @@ export default function CardsTab({
                     {card.name}
                   </Text>
                   <Text style={styles.cardBalanceText} numberOfLines={1}>
-                    {formatTRY(card.balance)}
+                    {fmt(card.balance)}
                   </Text>
                 </View>
               </Pressable>
@@ -841,24 +847,39 @@ export default function CardsTab({
                     <Text style={styles.creditStatLabel} numberOfLines={1}>
                       Limit
                     </Text>
-                    <Text style={styles.creditStatValue} numberOfLines={1}>
-                      {formatTRY(card.limit)}
+                    <Text
+                      style={styles.creditStatValue}
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.78}
+                    >
+                      {fmt(card.limit)}
                     </Text>
                   </View>
                   <View style={styles.creditStatBox}>
                     <Text style={styles.creditStatLabel} numberOfLines={1}>
                       Borç
                     </Text>
-                    <Text style={[styles.creditStatValue, { color: COLORS.red }]} numberOfLines={1}>
-                      {formatTRY(card.balance)}
+                    <Text
+                      style={[styles.creditStatValue, { color: COLORS.red }]}
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.78}
+                    >
+                      {fmt(card.balance)}
                     </Text>
                   </View>
                   <View style={styles.creditStatBox}>
                     <Text style={styles.creditStatLabel} numberOfLines={1}>
                       Kalan
                     </Text>
-                    <Text style={[styles.creditStatValue, { color: COLORS.green }]} numberOfLines={1}>
-                      {formatTRY(availableLimit)}
+                    <Text
+                      style={[styles.creditStatValue, { color: COLORS.green }]}
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.78}
+                    >
+                      {fmt(availableLimit)}
                     </Text>
                   </View>
                 </View>
@@ -944,7 +965,7 @@ export default function CardsTab({
                               {ins.title}
                             </Text>
                             <Text style={styles.installmentRowSub} numberOfLines={1}>
-                              {formatTRY(ins.monthlyAmount)}/ay · Kalan {ins.remainingCount}/
+                              {fmt(ins.monthlyAmount)}/ay · Kalan {ins.remainingCount}/
                               {ins.installmentCount} · {ins.billingDay}. gün
                             </Text>
                           </Pressable>
@@ -1316,21 +1337,20 @@ export default function CardsTab({
               </Text>
               {payingCard ? (
                 <Text style={sharedStyles.rowSub} numberOfLines={1}>
-                  Borç {formatTRY(payingCard.balance)} · Limit{' '}
-                  {formatTRY(getCreditAvailableLimit(payingCard))}
+                  Borç {fmt(payingCard.balance)} · Limit{' '}
+                  {fmt(getCreditAvailableLimit(payingCard))}
                 </Text>
               ) : null}
 
-              <Text style={sharedStyles.label}>Ödeme Tutarı (₺)</Text>
+              <Text style={sharedStyles.label}>
+                Ödeme Tutarı (₺) · Boş bırakılırsa tüm borç ödenir
+              </Text>
               <TextInput
                 style={sharedStyles.input}
-                placeholder="0"
+                placeholder={payingCard ? fmt(payingCard.balance) : '0'}
                 placeholderTextColor={COLORS.subtext}
                 keyboardType="decimal-pad"
                 value={payAmountInput}
-                onFocus={() => {
-                  if (payAmountInput === '0') setPayAmountInput('');
-                }}
                 onChangeText={(txt) =>
                   setPayAmountInput((prev) => sanitizeNumericTyping(txt, prev))
                 }
@@ -1371,7 +1391,7 @@ export default function CardsTab({
                               active && styles.cardChipTextActive,
                             ]}
                           >
-                            {bc.name} ({formatTRY(bc.balance)})
+                            {bc.name} ({fmt(bc.balance)})
                           </Text>
                         </Pressable>
                       );
@@ -1556,7 +1576,7 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean) =>
   },
   pageScroll: {
     flex: 1,
-    backgroundColor: COLORS.bg,
+    backgroundColor: 'transparent',
   },
   pageContent: {
     paddingBottom: 104,
@@ -1569,7 +1589,7 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean) =>
     gap: 16,
   },
   heroWrap: {
-    backgroundColor: COLORS.heroBg,
+    backgroundColor: 'transparent',
     paddingHorizontal: 18,
     paddingTop: 10,
     paddingBottom: 22,
@@ -1597,19 +1617,17 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean) =>
     backgroundColor: COLORS.heroDivider,
   },
   summaryLabel: {
-    fontFamily: FONT_FAMILY,
+    ...fontWeightStyle('700'),
     color: COLORS.heroSubtext,
-    fontSize: 11,
-    fontWeight: '600',
-    letterSpacing: 0.4,
+    fontSize: 10.5,
+    letterSpacing: 0.8,
     textTransform: 'uppercase',
   },
   summaryVal: {
-    fontFamily: FONT_FAMILY,
+    ...fontWeightStyle('800'),
     color: COLORS.heroText,
-    fontSize: 18,
-    fontWeight: '800',
-    letterSpacing: -0.5,
+    fontSize: 19,
+    letterSpacing: -0.55,
     fontVariant: ['tabular-nums'],
     marginTop: 4,
   },
@@ -1808,12 +1826,12 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean) =>
     height: 174,
     borderRadius: 24,
     backgroundColor: isDark
-      ? 'rgba(14, 23, 43, 0.84)'
-      : 'rgba(255, 255, 255, 0.92)',
+      ? 'rgba(18, 28, 54, 0.44)'
+      : 'rgba(255, 255, 255, 0.62)',
     borderWidth: 1,
     borderColor: COLORS.heroGlassBorder,
     borderTopColor: isDark
-      ? 'rgba(255, 255, 255, 0.30)'
+      ? 'rgba(255, 255, 255, 0.34)'
       : 'rgba(255, 255, 255, 1)',
     padding: 18,
     justifyContent: 'space-between',
@@ -1872,11 +1890,10 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean) =>
     fontWeight: '500',
   },
   physicalCardAmount: {
-    fontFamily: FONT_FAMILY,
+    ...fontWeightStyle('800'),
     color: COLORS.heroText,
-    fontSize: 28,
-    fontWeight: '800',
-    letterSpacing: -0.9,
+    fontSize: 30,
+    letterSpacing: -1.0,
     fontVariant: ['tabular-nums'],
     marginTop: 2,
   },

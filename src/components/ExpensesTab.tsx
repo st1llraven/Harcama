@@ -1,6 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useEffect, useMemo, useState } from 'react';
 import {
+  LayoutAnimation,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -8,12 +9,13 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { FONT_FAMILY, ThemeColors, useAppTheme } from '../theme/styles';
+import { FONT_FAMILY, fontWeightStyle, ThemeColors, useAppTheme } from '../theme/styles';
 import CheckToggle from './CheckToggle';
 import LiquidBackdrop from './LiquidBackdrop';
 import {
   CardInstallmentItem,
   CardItem,
+  CustomReminder,
   ExpenseCategoryType,
   ExpenseDetailItem,
   IncomeItem,
@@ -101,11 +103,14 @@ interface Props {
   lastUsedExpenseCardId?: string;
   lastUsedExpenseSourceType?: ExpenseChargeSourceType;
   privacyMode?: boolean;
+  autoCountPastNoSpendDays?: boolean;
+  customReminders?: CustomReminder[];
   onSaveIncome: (input: IncomeSaveInput) => void;
   onToggleIncomeConfirmed: (incomeId: string) => void;
   onDeleteIncome: (incomeId: string) => void;
   onSaveSubscription: (input: SubscriptionSaveInput) => void;
   onToggleSubscriptionCharged: (subId: string, deductWhenCharging?: boolean) => void;
+  onToggleSubscriptionPaused?: (subId: string) => void;
   onDeleteSubscription: (subId: string) => void;
   onSaveDailyExpense: (input: DailyExpenseSaveInput) => void;
   onDeleteExpenseDetail: (dateKey: string, itemId: string) => void;
@@ -118,6 +123,12 @@ interface Props {
       creditDebt?: number;
       remainingCreditLimit?: number;
     } | null
+  ) => void;
+  onToggleNoSpendDay?: (dateKey: string, dailyLimit?: number) => void;
+  onToggleReminderLogForDay?: (
+    dateKey: string,
+    reminderId: string,
+    reminderTitle?: string
   ) => void;
 }
 
@@ -151,20 +162,29 @@ export default function ExpensesTab({
   lastUsedExpenseCardId,
   lastUsedExpenseSourceType,
   privacyMode = false,
+  autoCountPastNoSpendDays = false,
+  customReminders = [],
   onSaveIncome,
   onToggleIncomeConfirmed,
   onDeleteIncome,
   onSaveSubscription,
   onToggleSubscriptionCharged,
+  onToggleSubscriptionPaused,
   onDeleteSubscription,
   onSaveDailyExpense,
   onDeleteExpenseDetail,
   onClearDailyExpense,
   onUpdateDailyBalance,
+  onToggleNoSpendDay,
+  onToggleReminderLogForDay,
 }: Props) {
   const { colors: COLORS, sharedStyles } = useAppTheme();
   const styles = useMemo(() => createStyles(COLORS), [COLORS]);
   const fmt = (val: number) => (privacyMode ? '•••• ₺' : formatTRY(val));
+  const calendarTrackableReminders = useMemo(
+    () => customReminders.filter((r) => r.trackOnCalendar),
+    [customReminders]
+  );
   const metrics = calculateMonthMetrics(month);
   const cells = buildCalendarCells(month.monthKey);
   const todayKey = getTodayDateKey();
@@ -234,6 +254,7 @@ export default function ExpensesTab({
 
   const [recurringTab, setRecurringTab] = useState<'subs' | 'incomes'>('subs');
   const [showExpiredItems, setShowExpiredItems] = useState(false);
+  const [showPausedSubs, setShowPausedSubs] = useState(false);
   const [balanceListModalVisible, setBalanceListModalVisible] = useState(false);
 
   const [previewDateKey, setPreviewDateKey] = useState<string>(() =>
@@ -861,9 +882,12 @@ export default function ExpensesTab({
   const sortedBalanceEntries = Object.entries(dailyBalances).sort(([a], [b]) =>
     b.localeCompare(a)
   );
-  const sortedSubs = [...activeMonthSubscriptions].sort(
-    (a, b) => a.billingDay - b.billingDay
-  );
+  const sortedSubs = [...activeMonthSubscriptions].sort((a, b) => {
+    if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+    return a.billingDay - b.billingDay;
+  });
+  const pausedSubsCount = sortedSubs.filter((s) => !s.isActive).length;
+  const subsToRender = sortedSubs.filter((s) => s.isActive || showPausedSubs);
   const sortedIncomes = [...activeMonthIncomes].sort((a, b) => a.payDay - b.payDay);
 
   const expiredCount =
@@ -991,6 +1015,10 @@ export default function ExpensesTab({
             <View style={[styles.dot, { backgroundColor: COLORS.primary }]} />
             <Text style={styles.legendText}>Bakiye</Text>
           </View>
+          <View style={styles.legendItem}>
+            <View style={[styles.dot, { backgroundColor: COLORS.noSpend }]} />
+            <Text style={styles.legendText}>Harcamasız</Text>
+          </View>
         </View>
 
         <View style={styles.weekRow}>
@@ -1033,14 +1061,30 @@ export default function ExpensesTab({
             const hasIncome = dayIncomeSum > 0;
             const hasOutflow = totalDayOutflow > 0;
             const hasBalance = Boolean(balanceEntry);
+            const isNoSpendMarked =
+              spent === 0 &&
+              (Boolean(month.noSpendDays?.[cell.dateKey]) ||
+                (autoCountPastNoSpendDays && cell.dateKey < todayKey));
+            const snapLimit =
+              month.dailyLimitSnapshots?.[cell.dateKey] ?? metrics.referenceDailyLimit;
+            const isUnderLimitDay =
+              spent > 0 && snapLimit > 0 && spent <= snapLimit;
+            const dayReminderIds = month.reminderLogs?.[cell.dateKey] ?? [];
+            const hasCustomReminderDone = dayReminderIds.length > 0;
 
             return (
               <View key={cell.key} style={styles.dayCellWrapper}>
                 <Pressable
                   onPress={() => {
                     if (isSelected && dayDetailExpanded) {
-                      openDayModal(cell.dateKey!, 'expense');
+                      LayoutAnimation.configureNext(
+                        LayoutAnimation.Presets.easeInEaseOut
+                      );
+                      setDayDetailExpanded(false);
                     } else {
+                      LayoutAnimation.configureNext(
+                        LayoutAnimation.Presets.easeInEaseOut
+                      );
                       setPreviewDateKey(cell.dateKey!);
                       setDayDetailExpanded(true);
                     }
@@ -1049,6 +1093,8 @@ export default function ExpensesTab({
                   accessibilityLabel={`${cell.day}. gün`}
                   style={({ pressed }) => [
                     styles.dayCell,
+                    isNoSpendMarked && !isSelected && { backgroundColor: COLORS.noSpendSoft },
+                    isUnderLimitDay && !isNoSpendMarked && !isSelected && { backgroundColor: COLORS.greenSoft },
                     isSelected && { backgroundColor: COLORS.primarySoft },
                     pressed && { opacity: 0.75 },
                   ]}
@@ -1079,14 +1125,20 @@ export default function ExpensesTab({
                   </View>
 
                   <View style={styles.cellDotsRow}>
-                    {hasIncome ? (
+                    {isNoSpendMarked ? (
+                      <View style={[styles.microDot, { backgroundColor: COLORS.noSpend }]} />
+                    ) : null}
+                    {hasIncome || isUnderLimitDay ? (
                       <View style={[styles.microDot, { backgroundColor: COLORS.green }]} />
                     ) : null}
-                    {hasOutflow ? (
+                    {hasOutflow && !isUnderLimitDay ? (
                       <View style={[styles.microDot, { backgroundColor: COLORS.red }]} />
                     ) : null}
                     {hasBalance ? (
                       <View style={[styles.microDot, { backgroundColor: COLORS.primary }]} />
+                    ) : null}
+                    {hasCustomReminderDone ? (
+                      <View style={[styles.microDot, { backgroundColor: '#A78BFA' }]} />
                     ) : null}
                     {endingInstallmentsToday.length > 0 ? (
                       <View style={[styles.microDot, { backgroundColor: COLORS.amber }]} />
@@ -1101,13 +1153,16 @@ export default function ExpensesTab({
 
       {/* Seçili Gün Açılır Detay Menüsü */}
       <View style={sharedStyles.card}>
-        <View style={styles.previewHeader}>
-          <Pressable
-            style={styles.flexShrink1}
-            onPress={() => setDayDetailExpanded((v) => !v)}
-            accessibilityRole="button"
-            accessibilityLabel="Gün detayını aç veya kapat"
-          >
+        <Pressable
+          style={styles.previewTopToggleRow}
+          onPress={() => {
+            LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+            setDayDetailExpanded((v) => !v);
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Gün detayını aç veya kapat"
+        >
+          <View style={styles.flexShrink1}>
             <View style={styles.previewTitleRow}>
               <Text style={sharedStyles.sectionTitle} numberOfLines={1}>
                 {formatDateLabel(activePreviewDate)}
@@ -1117,14 +1172,25 @@ export default function ExpensesTab({
                   <Text style={styles.todayChipText}>Bugün</Text>
                 </View>
               ) : null}
-              <Ionicons
-                name={dayDetailExpanded ? 'chevron-up' : 'chevron-down'}
-                size={16}
-                color={COLORS.subtext}
-              />
+              {calendarTrackableReminders
+                .filter((rem) =>
+                  (month.reminderLogs?.[activePreviewDate] ?? []).includes(rem.id)
+                )
+                .map((rem) => (
+                  <View key={rem.id} style={styles.mealBadgeChip}>
+                    <Ionicons name="checkmark-circle" size={11} color="#A78BFA" />
+                    <Text style={styles.mealBadgeText} numberOfLines={1}>
+                      {rem.title}
+                    </Text>
+                  </View>
+                ))}
             </View>
             <Text style={styles.previewSummaryLine} numberOfLines={1}>
               {[
+                Boolean(month.noSpendDays?.[activePreviewDate]) &&
+                previewExpenseItems.length === 0
+                  ? 'Harcamadım ✓'
+                  : null,
                 previewIncomes.length > 0 ? `${previewIncomes.length} gelir` : null,
                 previewSubs.length + previewExpenseItems.length + previewInstallments.length > 0
                   ? `${
@@ -1134,29 +1200,97 @@ export default function ExpensesTab({
                     } gider`
                   : null,
                 previewBalanceEntry
-                  ? `Bakiye: ${formatTRY(previewBalanceEntry.amount)}`
+                  ? `Bakiye: ${fmt(previewBalanceEntry.amount)}`
                   : null,
               ]
                 .filter(Boolean)
                 .join(' · ') || 'Hareket yok · Dokunarak aç'}
             </Text>
-          </Pressable>
-
-          <View style={styles.previewActions}>
-            <Pressable
-              style={styles.previewActionPill}
-              onPress={() => openDayModal(activePreviewDate, 'expense')}
-            >
-              <Ionicons name="add" size={14} color={COLORS.primary} />
-              <Text style={styles.previewActionText}>Harcama</Text>
-            </Pressable>
-            <Pressable
-              style={styles.previewSecondaryPill}
-              onPress={() => openDayModal(activePreviewDate, 'balance')}
-            >
-              <Text style={styles.previewSecondaryText}>Bakiye</Text>
-            </Pressable>
           </View>
+          <View style={styles.previewChevronCircle}>
+            <Ionicons
+              name={dayDetailExpanded ? 'chevron-up' : 'chevron-down'}
+              size={16}
+              color={COLORS.subtext}
+            />
+          </View>
+        </Pressable>
+
+        <View style={styles.previewActionsBar}>
+          <Pressable
+            style={styles.previewActionPill}
+            onPress={() => openDayModal(activePreviewDate, 'expense')}
+          >
+            <Ionicons name="add" size={14} color={COLORS.primary} />
+            <Text style={styles.previewActionText}>Harcama</Text>
+          </Pressable>
+          <Pressable
+            style={styles.previewSecondaryPill}
+            onPress={() => openDayModal(activePreviewDate, 'balance')}
+          >
+            <Text style={styles.previewSecondaryText}>Bakiye</Text>
+          </Pressable>
+          {onToggleNoSpendDay && previewExpenseItems.length === 0 ? (
+            <Pressable
+              style={[
+                styles.previewSecondaryPill,
+                Boolean(month.noSpendDays?.[activePreviewDate]) && {
+                  backgroundColor: COLORS.noSpendSoft,
+                },
+              ]}
+              onPress={() =>
+                onToggleNoSpendDay(activePreviewDate, metrics.referenceDailyLimit)
+              }
+            >
+              <Text
+                style={[
+                  styles.previewSecondaryText,
+                  Boolean(month.noSpendDays?.[activePreviewDate]) && {
+                    color: COLORS.noSpend,
+                  },
+                ]}
+              >
+                {Boolean(month.noSpendDays?.[activePreviewDate])
+                  ? 'Harcamadım ✓'
+                  : 'Harcamadım'}
+              </Text>
+            </Pressable>
+          ) : null}
+          {onToggleReminderLogForDay
+            ? calendarTrackableReminders.map((rem) => {
+                const done = (
+                  month.reminderLogs?.[activePreviewDate] ?? []
+                ).includes(rem.id);
+                return (
+                  <Pressable
+                    key={rem.id}
+                    style={[
+                      styles.previewSecondaryPill,
+                      done && {
+                        backgroundColor: 'rgba(167, 139, 250, 0.16)',
+                      },
+                    ]}
+                    onPress={() =>
+                      onToggleReminderLogForDay(
+                        activePreviewDate,
+                        rem.id,
+                        rem.title
+                      )
+                    }
+                  >
+                    <Text
+                      style={[
+                        styles.previewSecondaryText,
+                        done && { color: '#A78BFA' },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {done ? `${rem.title} ✓` : rem.title}
+                    </Text>
+                  </Pressable>
+                );
+              })
+            : null}
         </View>
 
         {dayDetailExpanded ? (
@@ -1187,7 +1321,7 @@ export default function ExpensesTab({
                   </Text>
                 </View>
                 <Text style={[styles.previewAmt, { color: COLORS.green }]}>
-                  +{formatTRY(inc.amount)}
+                  +{fmt(inc.amount)}
                 </Text>
               </Pressable>
             ))}
@@ -1210,7 +1344,7 @@ export default function ExpensesTab({
                   </Text>
                 </View>
                 <Text style={[styles.previewAmt, { color: COLORS.red }]}>
-                  -{formatTRY(s.amount)}
+                  -{fmt(s.amount)}
                 </Text>
               </Pressable>
             ))}
@@ -1227,7 +1361,7 @@ export default function ExpensesTab({
                   <Text style={sharedStyles.rowSub}>Taksit</Text>
                 </View>
                 <Text style={[styles.previewAmt, { color: COLORS.red }]}>
-                  -{formatTRY(ins.monthlyAmount)}
+                  -{fmt(ins.monthlyAmount)}
                 </Text>
               </View>
             ))}
@@ -1252,7 +1386,7 @@ export default function ExpensesTab({
                     </Text>
                   </View>
                   <Text style={[styles.previewAmt, { color: COLORS.red }]}>
-                    -{formatTRY(det.amount)}
+                    -{fmt(det.amount)}
                   </Text>
                 </Pressable>
               );
@@ -1270,10 +1404,12 @@ export default function ExpensesTab({
             </Text>
             <Text style={sharedStyles.rowSub} numberOfLines={1}>
               {recurringTab === 'subs'
-                ? `Aylık Abonelik: ${formatTRY(
-                    sortedSubs.reduce((s, x) => s + x.amount, 0)
+                ? `Aylık Abonelik: ${fmt(
+                    sortedSubs
+                      .filter((x) => x.isActive)
+                      .reduce((s, x) => s + x.amount, 0)
                   )}`
-                : `Aylık Gelir: ${formatTRY(
+                : `Aylık Gelir: ${fmt(
                     sortedIncomes.reduce((s, x) => s + x.amount, 0)
                   )}`}
             </Text>
@@ -1341,7 +1477,7 @@ export default function ExpensesTab({
               </Pressable>
             </View>
           ) : (
-            sortedSubs.map((sub) => {
+            subsToRender.map((sub) => {
               const charged = sub.isCharged !== false;
               const appliedCardName = getCardName(sub.appliedCardId);
               const plannedCardName = getCardName(sub.cardId);
@@ -1351,7 +1487,10 @@ export default function ExpensesTab({
               const cardText = appliedCardName ?? plannedCardName;
 
               return (
-                <View key={sub.id} style={sharedStyles.rowItem}>
+                <View
+                  key={sub.id}
+                  style={[sharedStyles.rowItem, !sub.isActive && { opacity: 0.56 }]}
+                >
                   <Pressable
                     style={[styles.flowRowLeft, styles.flexShrink1]}
                     onPress={() => openEditSub(sub)}
@@ -1360,16 +1499,24 @@ export default function ExpensesTab({
                       style={[
                         styles.flowIconCircle,
                         {
-                          backgroundColor: charged
+                          backgroundColor: !sub.isActive
+                            ? COLORS.neutralSoft
+                            : charged
                             ? COLORS.primarySoft
                             : COLORS.amberSoft,
                         },
                       ]}
                     >
                       <Ionicons
-                        name="repeat-outline"
+                        name={!sub.isActive ? 'pause-outline' : 'repeat-outline'}
                         size={17}
-                        color={charged ? COLORS.primary : COLORS.amber}
+                        color={
+                          !sub.isActive
+                            ? COLORS.subtext
+                            : charged
+                            ? COLORS.primary
+                            : COLORS.amber
+                        }
                       />
                     </View>
                     <View style={styles.flexShrink1}>
@@ -1380,11 +1527,19 @@ export default function ExpensesTab({
                         {Math.min(sub.billingDay, metrics.daysInMonth)}. gün ·{' '}
                         <Text
                           style={{
-                            color: charged ? COLORS.green : COLORS.amber,
-                            fontWeight: '500',
+                            color: !sub.isActive
+                              ? COLORS.subtext
+                              : charged
+                              ? COLORS.green
+                              : COLORS.amber,
+                            fontWeight: '600',
                           }}
                         >
-                          {charged ? 'Çekildi' : 'Bekliyor'}
+                          {!sub.isActive
+                            ? 'Durduruldu'
+                            : charged
+                            ? 'Çekildi'
+                            : 'Bekliyor'}
                         </Text>
                         {durationLabel}
                         {cardText ? ` · ${cardText}` : ''}
@@ -1394,15 +1549,39 @@ export default function ExpensesTab({
 
                   <View style={styles.subActions}>
                     <Text style={[styles.rowAmount, { color: COLORS.text }]} numberOfLines={1}>
-                      {formatTRY(sub.amount)}
+                      {fmt(sub.amount)}
                     </Text>
-                    <CheckToggle
-                      variant="circle"
-                      tone="green"
-                      value={charged}
-                      onValueChange={() => handleToggleChargedWithSmartDefault(sub)}
-                      accessibilityLabel={`${sub.name} çekildi durumu`}
-                    />
+                    {onToggleSubscriptionPaused ? (
+                      <Pressable
+                        onPress={() => onToggleSubscriptionPaused(sub.id)}
+                        hitSlop={8}
+                        accessibilityRole="button"
+                        accessibilityLabel={
+                          sub.isActive
+                            ? `${sub.name} aboneliğini durdur`
+                            : `${sub.name} aboneliğini tekrar aç`
+                        }
+                      >
+                        <Ionicons
+                          name={
+                            sub.isActive
+                              ? 'pause-circle-outline'
+                              : 'play-circle-outline'
+                          }
+                          size={20}
+                          color={sub.isActive ? COLORS.subtext : COLORS.green}
+                        />
+                      </Pressable>
+                    ) : null}
+                    {sub.isActive ? (
+                      <CheckToggle
+                        variant="circle"
+                        tone="green"
+                        value={charged}
+                        onValueChange={() => handleToggleChargedWithSmartDefault(sub)}
+                        accessibilityLabel={`${sub.name} çekildi durumu`}
+                      />
+                    ) : null}
                     <Pressable onPress={() => deleteSub(sub)} hitSlop={8}>
                       <Ionicons name="trash-outline" size={16} color={COLORS.subtext} />
                     </Pressable>
@@ -1479,7 +1658,7 @@ export default function ExpensesTab({
                     ]}
                     numberOfLines={1}
                   >
-                    +{formatTRY(item.amount)}
+                    +{fmt(item.amount)}
                   </Text>
                   {recurring ? (
                     <CheckToggle
@@ -1498,6 +1677,27 @@ export default function ExpensesTab({
             );
           })
         )}
+
+        {recurringTab === 'subs' && pausedSubsCount > 0 ? (
+          <Pressable
+            style={styles.pausedToggleRow}
+            onPress={() => {
+              LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+              setShowPausedSubs((v) => !v);
+            }}
+            accessibilityRole="button"
+          >
+            <Ionicons name="pause-circle-outline" size={16} color={COLORS.subtext} />
+            <Text style={styles.pausedToggleText}>
+              Durdurulanlar ({pausedSubsCount})
+            </Text>
+            <Ionicons
+              name={showPausedSubs ? 'chevron-up' : 'chevron-down'}
+              size={16}
+              color={COLORS.subtext}
+            />
+          </Pressable>
+        ) : null}
 
         {expiredCount > 0 ? (
           <View style={styles.expiredBox}>
@@ -1524,7 +1724,7 @@ export default function ExpensesTab({
                       {ex.name}
                     </Text>
                     <Text style={styles.expiredAmt} numberOfLines={1}>
-                      {formatTRY(ex.amount)}
+                      {fmt(ex.amount)}
                     </Text>
                   </View>
                 ))
@@ -1563,13 +1763,13 @@ export default function ExpensesTab({
                         {formatDateLabel(dateKey)}
                       </Text>
                       <Text style={sharedStyles.rowSub} numberOfLines={1}>
-                        Borç {formatTRY(entry.creditDebt ?? 0)} · Limit{' '}
-                        {formatTRY(entry.remainingCreditLimit ?? 0)}
+                        Borç {fmt(entry.creditDebt ?? 0)} · Limit{' '}
+                        {fmt(entry.remainingCreditLimit ?? 0)}
                         {entry.note ? ` · ${entry.note}` : ''}
                       </Text>
                     </View>
                     <Text style={styles.balanceRecordAmount} numberOfLines={1}>
-                      {formatTRY(entry.amount)}
+                      {fmt(entry.amount)}
                     </Text>
                   </Pressable>
                 ))
@@ -1645,7 +1845,7 @@ export default function ExpensesTab({
                           </Text>
                           <View style={styles.detailRightActions}>
                             <Text style={[styles.detailEntryAmount, { color: COLORS.green }]}>
-                              +{formatTRY(inc.amount)}
+                              +{fmt(inc.amount)}
                             </Text>
                             <Pressable
                               onPress={() => handleDeleteInc(inc)}
@@ -1669,7 +1869,7 @@ export default function ExpensesTab({
                             {s.name}
                           </Text>
                           <Text style={[styles.detailEntryAmount, { color: COLORS.red }]}>
-                            -{formatTRY(s.amount)}
+                            -{fmt(s.amount)}
                           </Text>
                         </View>
                       ))}
@@ -1682,7 +1882,7 @@ export default function ExpensesTab({
                             {ins.title} ({ins.cardName})
                           </Text>
                           <Text style={[styles.detailEntryAmount, { color: COLORS.red }]}>
-                            -{formatTRY(ins.monthlyAmount)}
+                            -{fmt(ins.monthlyAmount)}
                           </Text>
                         </View>
                       ))}
@@ -1726,7 +1926,7 @@ export default function ExpensesTab({
                             </Pressable>
                             <View style={styles.detailRightCol}>
                               <Text style={[styles.detailEntryAmount, { color: COLORS.red }]}>
-                                -{formatTRY(det.amount)}
+                                -{fmt(det.amount)}
                               </Text>
                               <View style={styles.detailIcons}>
                                 <Pressable
@@ -1744,7 +1944,7 @@ export default function ExpensesTab({
                                     onPress={() =>
                                       confirmAction(
                                         'Harcamayı Sil',
-                                        `${formatTRY(det.amount)} silinsin mi?`,
+                                        `${fmt(det.amount)} silinsin mi?`,
                                         () => {
                                           onDeleteExpenseDetail(selectedDateKey, det.id);
                                           if (currentDetailItems.length <= 1) {
@@ -1905,8 +2105,8 @@ export default function ExpensesTab({
                               const active = selectedCardId === c.id;
                               const valLabel =
                                 expenseSourceType === 'debit'
-                                  ? formatTRY(c.balance)
-                                  : formatTRY(getCreditAvailableLimit(c));
+                                  ? fmt(c.balance)
+                                  : fmt(getCreditAvailableLimit(c));
                               return (
                                 <Pressable
                                   key={c.id}
@@ -2033,7 +2233,7 @@ export default function ExpensesTab({
                     >
                       <Ionicons name="card-outline" size={14} color={COLORS.primary} />
                       <Text style={styles.fillCardsBtnText}>
-                        Güncel kartları doldur ({formatTRY(totalCardBalance)})
+                        Güncel kartları doldur ({fmt(totalCardBalance)})
                       </Text>
                     </Pressable>
                   ) : null}
@@ -2273,8 +2473,8 @@ export default function ExpensesTab({
                         const active = subCardId === c.id;
                         const valLabel =
                           subSourceType === 'debit'
-                            ? formatTRY(c.balance)
-                            : formatTRY(getCreditAvailableLimit(c));
+                            ? fmt(c.balance)
+                            : fmt(getCreditAvailableLimit(c));
                         return (
                           <Pressable
                             key={c.id}
@@ -2460,7 +2660,7 @@ export default function ExpensesTab({
                               active && styles.cardChipTextActive,
                             ]}
                           >
-                            {card.name} ({formatTRY(card.balance)})
+                            {card.name} ({fmt(card.balance)})
                           </Text>
                         </Pressable>
                       );
@@ -2497,7 +2697,7 @@ const createStyles = (COLORS: ThemeColors) =>
   },
   pageScroll: {
     flex: 1,
-    backgroundColor: COLORS.bg,
+    backgroundColor: 'transparent',
   },
   pageContent: {
     paddingBottom: 104,
@@ -2510,7 +2710,7 @@ const createStyles = (COLORS: ThemeColors) =>
     gap: 16,
   },
   heroWrap: {
-    backgroundColor: COLORS.heroBg,
+    backgroundColor: 'transparent',
     paddingHorizontal: 18,
     paddingTop: 10,
     paddingBottom: 22,
@@ -2571,19 +2771,17 @@ const createStyles = (COLORS: ThemeColors) =>
     backgroundColor: COLORS.heroDivider,
   },
   calHeroStatLabel: {
-    fontFamily: FONT_FAMILY,
+    ...fontWeightStyle('700'),
     color: COLORS.heroSubtext,
-    fontSize: 11,
-    fontWeight: '600',
-    letterSpacing: 0.4,
+    fontSize: 10.5,
+    letterSpacing: 0.8,
     textTransform: 'uppercase',
   },
   calHeroStatVal: {
-    fontFamily: FONT_FAMILY,
+    ...fontWeightStyle('800'),
     color: COLORS.heroText,
-    fontSize: 17,
-    fontWeight: '800',
-    letterSpacing: -0.45,
+    fontSize: 17.5,
+    letterSpacing: -0.5,
     fontVariant: ['tabular-nums'],
     marginTop: 3,
   },
@@ -2622,10 +2820,10 @@ const createStyles = (COLORS: ThemeColors) =>
     alignItems: 'center',
   },
   recurringSegmentBtnActive: {
-    backgroundColor: COLORS.card,
-    shadowColor: '#0F172A',
-    shadowOpacity: 0.06,
-    shadowRadius: 6,
+    backgroundColor: COLORS.ctaBg,
+    shadowColor: '#000000',
+    shadowOpacity: 0.14,
+    shadowRadius: 8,
     shadowOffset: { width: 0, height: 2 },
     elevation: 2,
   },
@@ -2635,13 +2833,31 @@ const createStyles = (COLORS: ThemeColors) =>
     paddingRight: 8,
   },
   recurringSegmentText: {
+    fontFamily: FONT_FAMILY,
     fontSize: 12.5,
-    fontWeight: '500',
+    fontWeight: '600',
     color: COLORS.subtext,
   },
   recurringSegmentTextActive: {
-    color: COLORS.text,
+    color: COLORS.ctaText,
+    fontWeight: '700',
+  },
+  pausedToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 8,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: 14,
+    backgroundColor: COLORS.neutralSoft,
+  },
+  pausedToggleText: {
+    flex: 1,
+    fontFamily: FONT_FAMILY,
+    fontSize: 12.5,
     fontWeight: '600',
+    color: COLORS.subtext,
   },
   expiredBox: {
     marginTop: 10,
@@ -2788,15 +3004,47 @@ const createStyles = (COLORS: ThemeColors) =>
     height: 5,
     borderRadius: 2.5,
   },
-  previewHeader: {
+  previewTopToggleRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 10,
   },
+  previewChevronCircle: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: COLORS.neutralSoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  previewActionsBar: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 7,
+    marginTop: 12,
+  },
+  mealBadgeChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: 'rgba(167, 139, 250, 0.16)',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  mealBadgeText: {
+    fontFamily: FONT_FAMILY,
+    fontSize: 10.5,
+    fontWeight: '600',
+    color: '#A78BFA',
+  },
   previewTitleRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    flexWrap: 'wrap',
     gap: 6,
   },
   previewSummaryLine: {

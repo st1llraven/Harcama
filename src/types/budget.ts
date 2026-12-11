@@ -136,6 +136,45 @@ export interface BaselineAnchor {
   theoreticalAtAnchor: number; // O günkü teorik kalan bütçe
 }
 
+export interface SchoolMealEntry {
+  purchased: boolean;
+  note?: string;
+}
+
+export interface ReminderTime {
+  hour: number;
+  minute: number;
+}
+
+export interface CustomReminder {
+  id: string;
+  title: string;
+  enabled: boolean;
+  hour: number; // geriye dönük uyumluluk
+  minute: number;
+  times?: ReminderTime[]; // Gün içinde birden fazla saat
+  days: number[]; // 1=Pzt ... 7=Paz
+  repeatMode?: 'weekly' | 'once'; // Tekrarlama modu
+  snoozeMinutes?: number; // 0 = kapalı, 5/10/15/30 dk erteleme
+  trackOnCalendar: boolean;
+}
+
+export interface SubscriptionNotificationRule {
+  upcomingEnabled: boolean;
+  cancelEnabled: boolean;
+}
+
+export interface NotificationSettings {
+  enabled: boolean;
+  subUpcomingEnabled: boolean;
+  subUpcomingDaysBefore: number;
+  subCancelReminderEnabled: boolean;
+  subCancelDaysBefore: number;
+  selectedSubscriptionIds?: string[]; // eski kayıt uyumluluğu
+  subscriptionRules?: Record<string, SubscriptionNotificationRule>; // Abonelik bazlı ayrı Ödeme / İptal bildirim seçimi
+  customReminders: CustomReminder[];
+}
+
 export interface MonthData {
   monthKey: string; // YYYY-MM
   incomes: IncomeItem[];
@@ -143,6 +182,10 @@ export interface MonthData {
   dailyExpenses: Record<string, DailyExpenseEntry>; // key: YYYY-MM-DD
   dailyBalances: Record<string, DailyBalanceEntry>; // key: YYYY-MM-DD
   cardSnapshots: Record<string, DailyCardSnapshot>; // key: YYYY-MM-DD
+  noSpendDays?: Record<string, boolean>; // key: YYYY-MM-DD ("Harcamadım" işaretli günler)
+  dailyLimitSnapshots?: Record<string, number>; // key: YYYY-MM-DD (o günkü günlük harcanabilir limit)
+  schoolMealDays?: Record<string, SchoolMealEntry>; // eski kayıt uyumluluğu
+  reminderLogs?: Record<string, string[]>; // key: YYYY-MM-DD -> tamamlanan CustomReminder ID'leri
   paidDebtAmount?: number; // O ay kredi kartlarına ödenen borç tutarı
   baselineAnchor?: BaselineAnchor;
 }
@@ -190,6 +233,8 @@ export interface AppState {
   lastUsedExpenseCardId?: string; // Son harcamada kullanılan kart (akıllı varsayılan)
   lastUsedExpenseSourceType?: 'debit' | 'credit';
   themeMode?: ThemeMode; // 'system' | 'light' | 'dark'
+  notificationSettings?: NotificationSettings;
+  autoCountPastNoSpendDays?: boolean; // Geçmiş harcamasız günleri otomatik say (varsayılan: false)
 }
 
 export type TabKey = 'quick' | 'overview' | 'expenses' | 'cards' | 'goals';

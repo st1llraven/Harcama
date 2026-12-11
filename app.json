@@ -8,7 +8,7 @@
     "scheme": "harcama",
     "userInterfaceStyle": "automatic",
     "ios": {
-      "icon": "./assets/expo.icon",
+      "icon": "./assets/images/icon.png",
       "bundleIdentifier": "com.arday.harcama",
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false
@@ -29,12 +29,16 @@
     },
     "plugins": [
       "expo-router",
+      "expo-notifications",
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#208AEF",
+          "backgroundColor": "#050811",
           "image": "./assets/images/splash-icon.png",
-          "imageWidth": 76
+          "imageWidth": 76,
+          "dark": {
+            "backgroundColor": "#050811"
+          }
         }
       ]
     ],

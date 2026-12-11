@@ -8,11 +8,19 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { FONT_FAMILY, ThemeColors, useAppTheme } from '../theme/styles';
+import { FONT_FAMILY, fontWeightStyle, ThemeColors, useAppTheme } from '../theme/styles';
 import AppModal from './AppModal';
 import CheckToggle from './CheckToggle';
 import LiquidBackdrop from './LiquidBackdrop';
-import { CardItem, GoalItem, SavingsLog } from '../types/budget';
+import RemindersSection from './RemindersSection';
+import {
+  CardItem,
+  GoalItem,
+  NotificationSettings,
+  SavingsLog,
+  SubscriptionItem,
+} from '../types/budget';
+import { DEFAULT_NOTIFICATION_SETTINGS } from '../utils/notificationUtils';
 import {
   confirmAction,
   createId,
@@ -35,6 +43,8 @@ interface Props {
   savingsLogs: SavingsLog[];
   goals: GoalItem[];
   cards?: CardItem[];
+  subscriptions?: SubscriptionItem[];
+  notificationSettings?: NotificationSettings;
   privacyMode?: boolean;
   onChangeGeneralSavings: (
     type: 'add' | 'withdraw',
@@ -44,6 +54,7 @@ interface Props {
     linkBankCard?: boolean
   ) => void;
   onUpdateGoals: (goals: GoalItem[], cardSync?: SavingsMutationInput) => void;
+  onSaveNotificationSettings?: (next: NotificationSettings) => void;
 }
 
 function sanitizeNumericTyping(nextText: string, prevText: string): string {
@@ -74,9 +85,12 @@ export default function GoalsTab({
   savingsLogs,
   goals,
   cards = [],
+  subscriptions = [],
+  notificationSettings = DEFAULT_NOTIFICATION_SETTINGS,
   privacyMode = false,
   onChangeGeneralSavings,
   onUpdateGoals,
+  onSaveNotificationSettings,
 }: Props) {
   const { colors: COLORS, sharedStyles } = useAppTheme();
   const styles = useMemo(() => createStyles(COLORS), [COLORS]);
@@ -412,7 +426,7 @@ export default function GoalsTab({
                     numberOfLines={1}
                   >
                     {isAdd ? '+' : '-'}
-                    {formatTRY(log.amount)}
+                    {fmt(log.amount)}
                   </Text>
                 </View>
               );
@@ -487,7 +501,7 @@ export default function GoalsTab({
                         ) : null}
                       </View>
                       <Text style={sharedStyles.rowSub} numberOfLines={1}>
-                        {formatTRY(goal.savedAmount)} / {formatTRY(goal.targetAmount)} (%
+                        {fmt(goal.savedAmount)} / {fmt(goal.targetAmount)} (%
                         {Math.round(pct)})
                       </Text>
                     </View>
@@ -511,7 +525,7 @@ export default function GoalsTab({
 
                 <View style={styles.goalBottomRow}>
                   <Text style={[styles.remainingText, styles.flexShrink1]} numberOfLines={1}>
-                    {reached ? 'Hedefe ulaşıldı' : `Kalan: ${formatTRY(remaining)}`}
+                    {reached ? 'Hedefe ulaşıldı' : `Kalan: ${fmt(remaining)}`}
                   </Text>
                   <View style={styles.vaultButtons}>
                     <Pressable
@@ -551,6 +565,14 @@ export default function GoalsTab({
           })
         )}
       </View>
+
+      {onSaveNotificationSettings ? (
+        <RemindersSection
+          subscriptions={subscriptions}
+          settings={notificationSettings}
+          onSaveSettings={onSaveNotificationSettings}
+        />
+      ) : null}
       </View>
 
       {/* Genel Birikim Ekle/Çıkar Modalı */}
@@ -627,7 +649,7 @@ export default function GoalsTab({
                               active && styles.cardChipTextActive,
                             ]}
                           >
-                            {c.name} ({formatTRY(c.balance)})
+                            {c.name} ({fmt(c.balance)})
                           </Text>
                         </Pressable>
                       );
@@ -783,7 +805,7 @@ export default function GoalsTab({
                               active && styles.cardChipTextActive,
                             ]}
                           >
-                            {c.name} ({formatTRY(c.balance)})
+                            {c.name} ({fmt(c.balance)})
                           </Text>
                         </Pressable>
                       );
@@ -839,7 +861,7 @@ const createStyles = (COLORS: ThemeColors) =>
   },
   pageScroll: {
     flex: 1,
-    backgroundColor: COLORS.bg,
+    backgroundColor: 'transparent',
   },
   pageContent: {
     paddingBottom: 104,
@@ -852,7 +874,7 @@ const createStyles = (COLORS: ThemeColors) =>
     gap: 16,
   },
   heroWrap: {
-    backgroundColor: COLORS.heroBg,
+    backgroundColor: 'transparent',
     paddingHorizontal: 18,
     paddingTop: 10,
     paddingBottom: 24,
@@ -869,19 +891,17 @@ const createStyles = (COLORS: ThemeColors) =>
     alignItems: 'center',
   },
   summaryLabel: {
-    fontFamily: FONT_FAMILY,
+    ...fontWeightStyle('700'),
     color: COLORS.heroSubtext,
-    fontSize: 12,
-    fontWeight: '700',
-    letterSpacing: 1.0,
+    fontSize: 11,
+    letterSpacing: 1.4,
     textTransform: 'uppercase',
   },
   summaryAmount: {
-    fontFamily: FONT_FAMILY,
+    ...fontWeightStyle('800'),
     color: COLORS.heroText,
-    fontSize: 46,
-    fontWeight: '800',
-    letterSpacing: -1.6,
+    fontSize: 48,
+    letterSpacing: -1.8,
     fontVariant: ['tabular-nums'],
     marginTop: 6,
   },
@@ -906,10 +926,9 @@ const createStyles = (COLORS: ThemeColors) =>
     fontWeight: '600',
   },
   vaultBalance: {
-    fontFamily: FONT_FAMILY,
-    fontSize: 24,
-    fontWeight: '800',
-    letterSpacing: -0.6,
+    ...fontWeightStyle('800'),
+    fontSize: 25,
+    letterSpacing: -0.7,
     fontVariant: ['tabular-nums'],
     color: COLORS.green,
     marginTop: 4,

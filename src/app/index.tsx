@@ -1,7 +1,9 @@
 import { Ionicons } from '@expo/vector-icons';
+import * as Clipboard from 'expo-clipboard';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Animated,
   Pressable,
   ScrollView,
   Share,
@@ -11,11 +13,13 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import AppBackdrop from '../components/AppBackdrop';
 import AppModal from '../components/AppModal';
 import CardsTab, {
   AddInstallmentInput,
   getCreditAvailableLimit,
 } from '../components/CardsTab';
+import CheckToggle from '../components/CheckToggle';
 import ExpensesTab, {
   DailyExpenseSaveInput,
   DEFAULT_LOW_BALANCE_WARNING_TRY,
@@ -23,6 +27,7 @@ import ExpensesTab, {
   IncomeSaveInput,
   SubscriptionSaveInput,
 } from '../components/ExpensesTab';
+import GlassSurface from '../components/GlassSurface';
 import GoalsTab, { SavingsMutationInput } from '../components/GoalsTab';
 import OverviewTab from '../components/OverviewTab';
 import QuickNumpadModal from '../components/QuickNumpadModal';
@@ -30,11 +35,13 @@ import {
   createEmptyMonth,
   createInitialState,
   ensureMonthExists,
+  hydrateAppState,
   loadAppState,
   saveAppState,
 } from '../storage/budgetStorage';
 import {
   FONT_FAMILY,
+  fontWeightStyle,
   LIQUID_GLASS_WEB,
   ThemeColors,
   useAppTheme,
@@ -51,12 +58,14 @@ import {
   GoalItem,
   IncomeItem,
   MonthData,
+  NotificationSettings,
   SubscriptionItem,
   SubscriptionSourceType,
   TabKey,
   ThemeMode,
 } from '../types/budget';
 import {
+  calculateDailySpendable,
   calculateMonthMetrics,
   confirmAction,
   createId,
@@ -70,6 +79,10 @@ import {
   parseDayOfMonth,
   shiftMonthKey,
 } from '../utils/budgetUtils';
+import {
+  DEFAULT_NOTIFICATION_SETTINGS,
+  syncScheduledNotifications,
+} from '../utils/notificationUtils';
 
 const LEFT_TABS: Array<{
   key: TabKey;
@@ -177,8 +190,8 @@ function pushHistorySnapshot(
   label: string
 ): ActionHistoryEntry[] {
   const cleanClone: AppState = {
-    months: prevState.months,
-    cards: prevState.cards,
+    months: JSON.parse(JSON.stringify(prevState.months)),
+    cards: JSON.parse(JSON.stringify(prevState.cards)),
     generalSavings: prevState.generalSavings,
     savingsLogs: prevState.savingsLogs,
     goals: prevState.goals,
@@ -187,6 +200,9 @@ function pushHistorySnapshot(
     dailySpendableConfig: prevState.dailySpendableConfig,
     lastUsedExpenseCardId: prevState.lastUsedExpenseCardId,
     lastUsedExpenseSourceType: prevState.lastUsedExpenseSourceType,
+    themeMode: prevState.themeMode,
+    notificationSettings: prevState.notificationSettings,
+    autoCountPastNoSpendDays: prevState.autoCountPastNoSpendDays,
   };
   const entry: ActionHistoryEntry = {
     id: createId(),
@@ -379,10 +395,15 @@ export default function MainScreen() {
   const [activeTab, setActiveTab] = useState<TabKey>('overview');
   const [privacyMode, setPrivacyMode] = useState(false);
   const [quickNumpadVisible, setQuickNumpadVisible] = useState(false);
+  const [importVisible, setImportVisible] = useState(false);
+  const [importText, setImportText] = useState('');
+  const [importError, setImportError] = useState('');
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [toastCanUndo, setToastCanUndo] = useState(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastAnim = useRef(new Animated.Value(0)).current;
+  const tabFadeAnim = useRef(new Animated.Value(1)).current;
 
   const [settingsVisible, setSettingsVisible] = useState(false);
   const [settingsTargetDay, setSettingsTargetDay] = useState('1');
@@ -395,10 +416,33 @@ export default function MainScreen() {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToastMessage(message);
     setToastCanUndo(canUndo);
+    toastAnim.setValue(0);
+    Animated.spring(toastAnim, {
+      toValue: 1,
+      damping: 18,
+      stiffness: 240,
+      mass: 0.75,
+      useNativeDriver: true,
+    }).start();
     toastTimerRef.current = setTimeout(() => {
-      setToastMessage(null);
-    }, 2800);
+      Animated.timing(toastAnim, {
+        toValue: 0,
+        duration: 180,
+        useNativeDriver: true,
+      }).start(() => {
+        setToastMessage(null);
+      });
+    }, 3000);
   };
+
+  useEffect(() => {
+    tabFadeAnim.setValue(0);
+    Animated.timing(tabFadeAnim, {
+      toValue: 1,
+      duration: 180,
+      useNativeDriver: true,
+    }).start();
+  }, [activeTab, tabFadeAnim]);
 
   useEffect(() => {
     let active = true;
@@ -437,6 +481,48 @@ export default function MainScreen() {
     if (!isLoaded) return;
     saveAppState(appState);
   }, [appState, isLoaded]);
+
+  // A3: Abonelik / bildirim ayarları değiştiğinde bildirimleri otomatik yeniden planla
+  const liveMonthKey = getCurrentMonthKey();
+  const liveMonthSubscriptions = appState.months[liveMonthKey]?.subscriptions;
+  useEffect(() => {
+    if (!isLoaded || !appState.notificationSettings) return;
+    syncScheduledNotifications(
+      appState.notificationSettings,
+      liveMonthSubscriptions ?? [],
+      liveMonthKey
+    );
+  }, [isLoaded, appState.notificationSettings, liveMonthSubscriptions, liveMonthKey]);
+
+  // A4: Bugünün günlük limit snapshot'ını işlem yapılmasa bile otomatik kaydet
+  useEffect(() => {
+    if (!isLoaded) return;
+    const tk = getTodayDateKey();
+    const mk = tk.slice(0, 7);
+    const m = appState.months[mk];
+    if (!m || typeof m.dailyLimitSnapshots?.[tk] === 'number') return;
+    const sp = calculateDailySpendable(appState);
+    if (!(sp.dailyLimit > 0)) return;
+    const limitValue = Math.round(sp.dailyLimit * 100) / 100;
+    setAppState((prev) => {
+      const ensured = ensureMonthExists(prev, mk);
+      const cm = ensured.months[mk];
+      if (typeof cm.dailyLimitSnapshots?.[tk] === 'number') return prev;
+      return {
+        ...ensured,
+        months: {
+          ...ensured.months,
+          [mk]: {
+            ...cm,
+            dailyLimitSnapshots: {
+              ...(cm.dailyLimitSnapshots ?? {}),
+              [tk]: limitValue,
+            },
+          },
+        },
+      };
+    });
+  }, [isLoaded, appState]);
 
   const handleChangeMonth = (delta: number) => {
     const nextKey = shiftMonthKey(selectedMonthKey, delta);
@@ -484,6 +570,13 @@ export default function MainScreen() {
     });
   };
 
+  const openQuickNumpad = () => {
+    if (selectedMonthKey !== getCurrentMonthKey()) {
+      handleJumpToday();
+    }
+    setQuickNumpadVisible(true);
+  };
+
   const handleUndoLastAction = () => {
     setAppState((prev) => {
       const list = prev.history ?? [];
@@ -491,6 +584,8 @@ export default function MainScreen() {
       const [latest, ...rest] = list;
       return {
         ...latest.snapshot,
+        themeMode: prev.themeMode,
+        notificationSettings: prev.notificationSettings,
         history: rest,
       };
     });
@@ -506,9 +601,9 @@ export default function MainScreen() {
     setSettingsVisible(true);
   };
 
-  const handleExportData = async () => {
-    try {
-      const exportPayload = {
+  const buildExportJson = () =>
+    JSON.stringify(
+      {
         exportedAt: new Date().toISOString(),
         months: appState.months,
         cards: appState.cards,
@@ -517,13 +612,66 @@ export default function MainScreen() {
         goals: appState.goals,
         lowBalanceThreshold: appState.lowBalanceThreshold,
         dailySpendableConfig: appState.dailySpendableConfig,
-      };
+        themeMode: appState.themeMode,
+        notificationSettings: appState.notificationSettings,
+        autoCountPastNoSpendDays: appState.autoCountPastNoSpendDays,
+        lastUsedExpenseCardId: appState.lastUsedExpenseCardId,
+        lastUsedExpenseSourceType: appState.lastUsedExpenseSourceType,
+      },
+      null,
+      2
+    );
+
+  const handleExportData = async () => {
+    try {
       await Share.share({
         title: 'Harcama Bütçe Yedeği',
-        message: JSON.stringify(exportPayload, null, 2),
+        message: buildExportJson(),
       });
     } catch {
       showToast('Dışa aktarma iptal edildi', false);
+    }
+  };
+
+  const handleCopyBackup = async () => {
+    try {
+      await Clipboard.setStringAsync(buildExportJson());
+      showToast('Yedek JSON panoya kopyalandı', false);
+    } catch {
+      showToast('Panoya kopyalanamadı', false);
+    }
+  };
+
+  const handleImportData = () => {
+    setImportError('');
+    try {
+      const parsed = JSON.parse(importText.trim());
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        typeof parsed.months !== 'object' ||
+        !Array.isArray(parsed.cards)
+      ) {
+        setImportError('Geçersiz yedek. İçinde "months" ve "cards" alanları olmalı.');
+        return;
+      }
+      confirmAction(
+        'Yedeği Geri Yükle',
+        'Mevcut tüm verilerin üzerine yazılacak. Devam edilsin mi?',
+        () => {
+          const hydrated = hydrateAppState(parsed);
+          const ensured = ensureMonthExists(hydrated, getCurrentMonthKey());
+          if (hydrated.themeMode) setThemeMode(hydrated.themeMode);
+          setAppState({ ...ensured, history: [] });
+          setSelectedMonthKey(getCurrentMonthKey());
+          setImportVisible(false);
+          setSettingsVisible(false);
+          setImportText('');
+          showToast('Yedek başarıyla yüklendi', false);
+        }
+      );
+    } catch {
+      setImportError('JSON okunamadı. Yedeği tam olarak yapıştırdığından emin ol.');
     }
   };
 
@@ -1214,6 +1362,126 @@ export default function MainScreen() {
     showToast('Abonelik silindi');
   };
 
+  const toggleSubscriptionPaused = (subId: string) => {
+    const existingSub = activeMonth.subscriptions.find((s) => s.id === subId);
+    if (!existingSub) return;
+    const willBeActive = !existingSub.isActive;
+    setAppState((prev) => {
+      const ensured = ensureMonthExists(prev, selectedMonthKey);
+      const currentMonth = ensured.months[selectedMonthKey];
+      const target = currentMonth.subscriptions.find((s) => s.id === subId);
+      if (!target) return prev;
+      const nextHistory = pushHistorySnapshot(
+        prev,
+        willBeActive ? `Abonelik açıldı: ${target.name}` : `Abonelik durduruldu: ${target.name}`
+      );
+      return {
+        ...ensured,
+        history: nextHistory,
+        months: {
+          ...ensured.months,
+          [selectedMonthKey]: {
+            ...currentMonth,
+            subscriptions: currentMonth.subscriptions.map((s) =>
+              s.id === subId ? { ...s, isActive: willBeActive } : s
+            ),
+          },
+        },
+      };
+    });
+    showToast(willBeActive ? 'Abonelik tekrar açıldı' : 'Abonelik durduruldu');
+  };
+
+  const toggleNoSpendDay = (dateKey: string, dailyLimitForDay?: number) => {
+    const targetMonthKey = dateKey.slice(0, 7) || selectedMonthKey;
+    const prevMarked = Boolean(appState.months[targetMonthKey]?.noSpendDays?.[dateKey]);
+    const willMark = !prevMarked;
+
+    setAppState((prev) => {
+      const ensured = ensureMonthExists(prev, targetMonthKey);
+      const currentMonth = ensured.months[targetMonthKey];
+      const nextHistory = pushHistorySnapshot(
+        prev,
+        willMark ? 'Harcamadım işaretlendi' : 'Harcamadım işareti kaldırıldı'
+      );
+      const nextNoSpend = { ...(currentMonth.noSpendDays ?? {}) };
+      if (willMark) {
+        nextNoSpend[dateKey] = true;
+      } else {
+        delete nextNoSpend[dateKey];
+      }
+      const nextSnapshots = { ...(currentMonth.dailyLimitSnapshots ?? {}) };
+      if (
+        typeof dailyLimitForDay === 'number' &&
+        dailyLimitForDay > 0 &&
+        typeof nextSnapshots[dateKey] !== 'number'
+      ) {
+        nextSnapshots[dateKey] = Math.round(dailyLimitForDay * 100) / 100;
+      }
+      return {
+        ...ensured,
+        history: nextHistory,
+        months: {
+          ...ensured.months,
+          [targetMonthKey]: {
+            ...currentMonth,
+            noSpendDays: nextNoSpend,
+            dailyLimitSnapshots: nextSnapshots,
+          },
+        },
+      };
+    });
+    showToast(
+      willMark ? 'Harcamadım olarak işaretlendi' : 'Harcamadım işareti kaldırıldı'
+    );
+  };
+
+  const toggleReminderLogForDay = (
+    dateKey: string,
+    reminderId: string,
+    reminderTitle = 'Anımsatıcı'
+  ) => {
+    const targetMonthKey = dateKey.slice(0, 7) || selectedMonthKey;
+    const prevIds = appState.months[targetMonthKey]?.reminderLogs?.[dateKey] ?? [];
+    const willAdd = !prevIds.includes(reminderId);
+
+    setAppState((prev) => {
+      const ensured = ensureMonthExists(prev, targetMonthKey);
+      const currentMonth = ensured.months[targetMonthKey];
+      const existingIds = currentMonth.reminderLogs?.[dateKey] ?? [];
+      const nextIds = willAdd
+        ? Array.from(new Set([...existingIds, reminderId]))
+        : existingIds.filter((id) => id !== reminderId);
+      const nextLogs = { ...(currentMonth.reminderLogs ?? {}) };
+      if (nextIds.length > 0) {
+        nextLogs[dateKey] = nextIds;
+      } else {
+        delete nextLogs[dateKey];
+      }
+      return {
+        ...ensured,
+        months: {
+          ...ensured.months,
+          [targetMonthKey]: {
+            ...currentMonth,
+            reminderLogs: nextLogs,
+          },
+        },
+      };
+    });
+    showToast(
+      willAdd ? `${reminderTitle} güne işlendi` : `${reminderTitle} işareti kaldırıldı`,
+      false
+    );
+  };
+
+  const handleSaveNotificationSettings = (next: NotificationSettings) => {
+    setAppState((prev) => ({
+      ...prev,
+      notificationSettings: next,
+    }));
+  };
+
   const saveDailyExpense = (input: DailyExpenseSaveInput) => {
     const rememberCard = Boolean(
       input.cardId && (input.deductFromCard || input.deductFromCredit)
@@ -1349,6 +1617,21 @@ export default function MainScreen() {
         };
       });
 
+      const nextNoSpend = { ...(currentMonth.noSpendDays ?? {}) };
+      if (nextNoSpend[input.dateKey]) {
+        delete nextNoSpend[input.dateKey];
+      }
+      const nextDailySnapshots = { ...(currentMonth.dailyLimitSnapshots ?? {}) };
+      if (
+        input.dateKey === getTodayDateKey() &&
+        typeof nextDailySnapshots[input.dateKey] !== 'number'
+      ) {
+        const preSpendable = calculateDailySpendable(ensured);
+        if (preSpendable.dailyLimit > 0) {
+          nextDailySnapshots[input.dateKey] = preSpendable.dailyLimit;
+        }
+      }
+
       return {
         ...ensured,
         cards: nextCards,
@@ -1364,6 +1647,8 @@ export default function MainScreen() {
           [targetMonthKey]: refreshTodaySnapshotIfExists(
             {
               ...currentMonth,
+              noSpendDays: nextNoSpend,
+              dailyLimitSnapshots: nextDailySnapshots,
               dailyExpenses: {
                 ...currentMonth.dailyExpenses,
                 [input.dateKey]: nextEntry,
@@ -2089,7 +2374,9 @@ export default function MainScreen() {
   }
 
   return (
-    <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
+    <View style={styles.rootShell}>
+      <AppBackdrop />
+      <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
       <View style={styles.topBar}>
         <View style={styles.topBarInner}>
           <View style={styles.topLeftGroup}>
@@ -2176,7 +2463,22 @@ export default function MainScreen() {
         </View>
       </View>
 
-      <View style={styles.content}>
+      <Animated.View
+        style={[
+          styles.content,
+          {
+            opacity: tabFadeAnim,
+            transform: [
+              {
+                translateY: tabFadeAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [6, 0],
+                }),
+              },
+            ],
+          },
+        ]}
+      >
         {activeTab === 'overview' && (
           <OverviewTab
             appState={appState}
@@ -2189,7 +2491,8 @@ export default function MainScreen() {
             lastUsedExpenseCardId={appState.lastUsedExpenseCardId}
             lastUsedExpenseSourceType={appState.lastUsedExpenseSourceType}
             privacyMode={privacyMode}
-            onOpenQuickNumpad={() => setQuickNumpadVisible(true)}
+            autoCountPastNoSpendDays={Boolean(appState.autoCountPastNoSpendDays)}
+            onOpenQuickNumpad={openQuickNumpad}
             onOpenSettings={openQuickSettings}
             onNavigateTab={setActiveTab}
             onSaveIncome={saveIncome}
@@ -2198,6 +2501,7 @@ export default function MainScreen() {
             onToggleSubscriptionCharged={toggleSubscriptionCharged}
             onSaveDailyExpense={saveDailyExpense}
             onDeleteExpenseDetail={deleteExpenseDetail}
+            onToggleNoSpendDay={toggleNoSpendDay}
           />
         )}
         {activeTab === 'expenses' && (
@@ -2208,16 +2512,21 @@ export default function MainScreen() {
             lastUsedExpenseCardId={appState.lastUsedExpenseCardId}
             lastUsedExpenseSourceType={appState.lastUsedExpenseSourceType}
             privacyMode={privacyMode}
+            autoCountPastNoSpendDays={Boolean(appState.autoCountPastNoSpendDays)}
+            customReminders={appState.notificationSettings?.customReminders ?? []}
             onSaveIncome={saveIncome}
             onToggleIncomeConfirmed={toggleIncomeConfirmed}
             onDeleteIncome={deleteIncome}
             onSaveSubscription={saveSubscription}
             onToggleSubscriptionCharged={toggleSubscriptionCharged}
+            onToggleSubscriptionPaused={toggleSubscriptionPaused}
             onDeleteSubscription={deleteSubscription}
             onSaveDailyExpense={saveDailyExpense}
             onDeleteExpenseDetail={deleteExpenseDetail}
             onClearDailyExpense={clearDailyExpense}
             onUpdateDailyBalance={updateDailyBalance}
+            onToggleNoSpendDay={toggleNoSpendDay}
+            onToggleReminderLogForDay={toggleReminderLogForDay}
           />
         )}
         {activeTab === 'cards' && (
@@ -2245,32 +2554,72 @@ export default function MainScreen() {
             savingsLogs={appState.savingsLogs}
             goals={appState.goals}
             cards={appState.cards}
+            subscriptions={activeMonth.subscriptions}
+            notificationSettings={
+              appState.notificationSettings ?? DEFAULT_NOTIFICATION_SETTINGS
+            }
             privacyMode={privacyMode}
             onChangeGeneralSavings={changeGeneralSavings}
             onUpdateGoals={updateGoals}
+            onSaveNotificationSettings={handleSaveNotificationSettings}
           />
         )}
-      </View>
+      </Animated.View>
 
       {toastMessage ? (
-        <View style={styles.toastBanner}>
-          <Ionicons name="checkmark-circle" size={16} color="#86EFAC" />
-          <Text style={styles.toastText} numberOfLines={1}>
-            {toastMessage}
-          </Text>
-          {toastCanUndo && (appState.history?.length ?? 0) > 0 ? (
-            <Pressable style={styles.toastUndoBtn} onPress={handleUndoLastAction}>
-              <Text style={styles.toastUndoText}>Geri Al</Text>
-            </Pressable>
-          ) : null}
-        </View>
+        <Animated.View
+          style={[
+            styles.toastWrap,
+            {
+              opacity: toastAnim,
+              transform: [
+                {
+                  translateY: toastAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [26, 0],
+                  }),
+                },
+                {
+                  scale: toastAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [0.95, 1],
+                  }),
+                },
+              ],
+            },
+          ]}
+        >
+          <GlassSurface
+            style={styles.toastBanner}
+            intensity={58}
+            tintOverlayColor={
+              isDark ? 'rgba(9, 14, 28, 0.78)' : 'rgba(15, 23, 42, 0.84)'
+            }
+          >
+            <Ionicons name="checkmark-circle" size={16} color="#86EFAC" />
+            <Text style={styles.toastText} numberOfLines={1}>
+              {toastMessage}
+            </Text>
+            {toastCanUndo && (appState.history?.length ?? 0) > 0 ? (
+              <Pressable
+                style={({ pressed }) => [
+                  styles.toastUndoBtn,
+                  pressed && { opacity: 0.8, transform: [{ scale: 0.94 }] },
+                ]}
+                onPress={handleUndoLastAction}
+              >
+                <Text style={styles.toastUndoText}>Geri Al</Text>
+              </Pressable>
+            ) : null}
+          </GlassSurface>
+        </Animated.View>
       ) : null}
 
       <View
         style={[styles.tabBarWrap, { bottom: Math.max(12, insets.bottom + 4) }]}
         pointerEvents="box-none"
       >
-        <View style={styles.tabBar}>
+        <GlassSurface style={styles.tabBar} intensity={54}>
           {LEFT_TABS.map((tab) => {
             const isActive = activeTab === tab.key;
             const activeIconColor = isDark ? '#060912' : '#FFFFFF';
@@ -2303,7 +2652,7 @@ export default function MainScreen() {
               styles.centerAddBtn,
               pressed && { opacity: 0.9, transform: [{ scale: 0.92 }] },
             ]}
-            onPress={() => setQuickNumpadVisible(true)}
+            onPress={openQuickNumpad}
             accessibilityRole="button"
             accessibilityLabel="Hızlı harcama ekle"
           >
@@ -2335,8 +2684,44 @@ export default function MainScreen() {
               </Pressable>
             );
           })}
-        </View>
+        </GlassSurface>
       </View>
+
+      <AppModal visible={importVisible} onClose={() => setImportVisible(false)}>
+        <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+          <Text style={sharedStyles.modalTitle}>Yedekten İçe Aktar</Text>
+          <Text style={sharedStyles.rowSub}>
+            Daha önce "Verileri Dışa Aktar" ile aldığın JSON yedeğini buraya yapıştır.
+          </Text>
+          <TextInput
+            style={[sharedStyles.input, styles.importInput]}
+            multiline
+            placeholder='{"months": { ... }, "cards": [ ... ]}'
+            placeholderTextColor={COLORS.subtext}
+            value={importText}
+            onChangeText={(txt) => {
+              setImportError('');
+              setImportText(txt);
+            }}
+            autoCorrect={false}
+            autoCapitalize="none"
+          />
+          {importError ? (
+            <Text style={sharedStyles.errorText}>{importError}</Text>
+          ) : null}
+          <View style={sharedStyles.modalActions}>
+            <Pressable
+              style={sharedStyles.btnSecondary}
+              onPress={() => setImportVisible(false)}
+            >
+              <Text style={sharedStyles.btnSecondaryText}>İptal</Text>
+            </Pressable>
+            <Pressable style={sharedStyles.btnPrimary} onPress={handleImportData}>
+              <Text style={sharedStyles.btnPrimaryText}>Yükle</Text>
+            </Pressable>
+          </View>
+        </ScrollView>
+      </AppModal>
 
       <QuickNumpadModal
         visible={quickNumpadVisible}
@@ -2345,6 +2730,7 @@ export default function MainScreen() {
         lastUsedExpenseCardId={appState.lastUsedExpenseCardId}
         privacyMode={privacyMode}
         onSaveDailyExpense={saveDailyExpense}
+        onSaveIncome={saveIncome}
       />
 
       <AppModal visible={settingsVisible} onClose={() => setSettingsVisible(false)}>
@@ -2420,6 +2806,28 @@ export default function MainScreen() {
             }
           />
 
+          <View style={styles.settingToggleBox}>
+            <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
+              <Text style={styles.settingToggleTitle}>
+                Geçmiş Harcamasız Günleri Otomatik Say
+              </Text>
+              <Text style={styles.settingToggleSub}>
+                Kapalıyken yalnızca “Harcamadım” seçtiğin günler sayılır ve işaretlenir.
+              </Text>
+            </View>
+            <CheckToggle
+              variant="pill"
+              value={Boolean(appState.autoCountPastNoSpendDays)}
+              onValueChange={(next) =>
+                setAppState((prev) => ({
+                  ...prev,
+                  autoCountPastNoSpendDays: next,
+                }))
+              }
+              accessibilityLabel="Geçmiş harcamasız günleri otomatik say"
+            />
+          </View>
+
           {settingsError ? (
             <Text style={sharedStyles.errorText}>{settingsError}</Text>
           ) : null}
@@ -2437,6 +2845,42 @@ export default function MainScreen() {
           </View>
 
           <View style={styles.settingsUtilityRow}>
+            <Pressable
+              style={styles.utilityBtn}
+              onPress={() => {
+                setSettingsVisible(false);
+                setActiveTab('goals');
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Anımsatıcılar ve bildirimlere git"
+            >
+              <Ionicons name="notifications-outline" size={16} color={COLORS.primary} />
+              <Text style={styles.utilityBtnText}>
+                Anımsatıcılar & Bildirimler → Birikim
+              </Text>
+            </Pressable>
+            <Pressable
+              style={styles.utilityBtn}
+              onPress={() => {
+                setImportError('');
+                setImportText('');
+                setImportVisible(true);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Yedekten veri içe aktar"
+            >
+              <Ionicons name="download-outline" size={16} color={COLORS.primary} />
+              <Text style={styles.utilityBtnText}>Verileri İçe Aktar</Text>
+            </Pressable>
+            <Pressable
+              style={styles.utilityBtn}
+              onPress={handleCopyBackup}
+              accessibilityRole="button"
+              accessibilityLabel="Yedeği panoya kopyala"
+            >
+              <Ionicons name="copy-outline" size={16} color={COLORS.primary} />
+              <Text style={styles.utilityBtnText}>Yedeği Panoya Kopyala</Text>
+            </Pressable>
             <Pressable
               style={styles.utilityBtn}
               onPress={handleExportData}
@@ -2458,6 +2902,7 @@ export default function MainScreen() {
         </ScrollView>
       </AppModal>
     </SafeAreaView>
+    </View>
   );
 }
 
@@ -2469,14 +2914,18 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean) =>
     justifyContent: 'center',
     backgroundColor: COLORS.bg,
   },
+  rootShell: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+  },
   container: {
     flex: 1,
-    backgroundColor: COLORS.heroBg,
+    backgroundColor: 'transparent',
   },
   topBar: {
     paddingHorizontal: 16,
     paddingVertical: 10,
-    backgroundColor: COLORS.heroBg,
+    backgroundColor: 'transparent',
   },
   topBarInner: {
     flexDirection: 'row',
@@ -2534,41 +2983,72 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean) =>
     minWidth: 0,
   },
   monthTitle: {
-    fontFamily: FONT_FAMILY,
-    fontSize: 16.5,
-    fontWeight: '700',
+    ...fontWeightStyle('800'),
+    fontSize: 17.5,
     color: COLORS.heroText,
-    letterSpacing: -0.3,
+    letterSpacing: -0.45,
   },
   todayHint: {
-    fontSize: 10,
+    ...fontWeightStyle('600'),
+    fontSize: 10.5,
     color: COLORS.heroAccentText,
     marginTop: 1,
   },
   content: {
     flex: 1,
-    backgroundColor: COLORS.bg,
+    backgroundColor: 'transparent',
   },
-  toastBanner: {
+  toastWrap: {
     position: 'absolute',
     left: 20,
     right: 20,
     bottom: 92,
     zIndex: 50,
+    alignItems: 'center',
+  },
+  toastBanner: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-    backgroundColor: '#0B0F19',
     paddingHorizontal: 16,
     paddingVertical: 12,
     borderRadius: 999,
     maxWidth: 460,
-    alignSelf: 'center',
+    width: '100%',
     shadowColor: '#000',
-    shadowOpacity: 0.24,
-    shadowRadius: 14,
+    shadowOpacity: 0.28,
+    shadowRadius: 16,
     shadowOffset: { width: 0, height: 6 },
     elevation: 8,
+  },
+  importInput: {
+    minHeight: 160,
+    maxHeight: 260,
+    marginTop: 12,
+    textAlignVertical: 'top',
+    fontSize: 12.5,
+  },
+  settingToggleBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 14,
+    padding: 14,
+    borderRadius: 16,
+    backgroundColor: COLORS.neutralSoft,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  settingToggleTitle: {
+    ...fontWeightStyle('600'),
+    fontSize: 13.5,
+    color: COLORS.text,
+  },
+  settingToggleSub: {
+    ...fontWeightStyle('500'),
+    fontSize: 11.5,
+    color: COLORS.subtext,
+    marginTop: 3,
   },
   settingsUtilityRow: {
     marginTop: 18,
@@ -2655,22 +3135,11 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean) =>
     paddingHorizontal: 8,
     paddingVertical: 6,
     borderRadius: 999,
-    backgroundColor: isDark
-      ? 'rgba(13, 19, 34, 0.82)'
-      : 'rgba(255, 255, 255, 0.92)',
-    borderWidth: 1,
-    borderColor: isDark
-      ? 'rgba(255, 255, 255, 0.14)'
-      : 'rgba(15, 23, 42, 0.08)',
-    borderTopColor: isDark
-      ? 'rgba(255, 255, 255, 0.28)'
-      : 'rgba(255, 255, 255, 1)',
-    shadowColor: isDark ? '#000000' : '#0F172A',
-    shadowOpacity: isDark ? 0.5 : 0.14,
+    shadowColor: isDark ? '#000000' : '#1E3A8A',
+    shadowOpacity: isDark ? 0.5 : 0.16,
     shadowRadius: 24,
     shadowOffset: { width: 0, height: 10 },
     elevation: 14,
-    ...LIQUID_GLASS_WEB,
   },
   tabItem: {
     width: 46,

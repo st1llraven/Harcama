@@ -10,11 +10,12 @@ import {
 } from 'react-native';
 import {
   FONT_FAMILY,
+  fontWeightStyle,
   LIQUID_GLASS_WEB,
   ThemeColors,
   useAppTheme,
 } from '../theme/styles';
-import { CardItem } from '../types/budget';
+import { CardItem, ExpenseCategoryType } from '../types/budget';
 import {
   formatDateLabel,
   formatTRY,
@@ -23,7 +24,7 @@ import {
 } from '../utils/budgetUtils';
 import AppModal from './AppModal';
 import { getCreditAvailableLimit } from './CardsTab';
-import { DailyExpenseSaveInput } from './ExpensesTab';
+import { DailyExpenseSaveInput, IncomeSaveInput } from './ExpensesTab';
 
 interface QuickNumpadModalProps {
   visible: boolean;
@@ -32,6 +33,7 @@ interface QuickNumpadModalProps {
   lastUsedExpenseCardId?: string;
   privacyMode?: boolean;
   onSaveDailyExpense: (input: DailyExpenseSaveInput) => void;
+  onSaveIncome?: (input: IncomeSaveInput) => void;
 }
 
 const NUMPAD_ROWS: Array<Array<string>> = [
@@ -41,6 +43,20 @@ const NUMPAD_ROWS: Array<Array<string>> = [
   [',', '0', 'back'],
 ];
 
+const QUICK_CATEGORIES: Array<{
+  key: ExpenseCategoryType;
+  icon: keyof typeof Ionicons.glyphMap;
+}> = [
+  { key: 'Diğer', icon: 'pricetag-outline' },
+  { key: 'Yemek', icon: 'restaurant-outline' },
+  { key: 'Market', icon: 'cart-outline' },
+  { key: 'Ulaşım', icon: 'bus-outline' },
+  { key: 'Alışveriş', icon: 'bag-outline' },
+  { key: 'Eğlence', icon: 'film-outline' },
+  { key: 'Faturalar', icon: 'receipt-outline' },
+  { key: 'Sağlık', icon: 'medkit-outline' },
+];
+
 export default function QuickNumpadModal({
   visible,
   onClose,
@@ -48,6 +64,7 @@ export default function QuickNumpadModal({
   lastUsedExpenseCardId,
   privacyMode = false,
   onSaveDailyExpense,
+  onSaveIncome,
 }: QuickNumpadModalProps) {
   const { colors: COLORS, isDark } = useAppTheme();
   const { height: windowHeight } = useWindowDimensions();
@@ -84,10 +101,16 @@ export default function QuickNumpadModal({
   const [lastPickedCardId, setLastPickedCardId] = useState<string | undefined>(undefined);
   const [isCardIndependent, setIsCardIndependent] = useState(false);
   const [error, setError] = useState('');
+  const [mode, setMode] = useState<'expense' | 'income'>('expense');
+  const [selectedCategory, setSelectedCategory] = useState<ExpenseCategoryType>('Diğer');
+  const isIncomeMode = mode === 'income';
+  const visibleCards = isIncomeMode ? bankCards : cards;
 
   // Reset form & preselect smart default card whenever modal opens
   useEffect(() => {
     if (!visible) return;
+    setMode('expense');
+    setSelectedCategory('Diğer');
     setRawAmount('');
     setError('');
     if (defaultCardId) {
@@ -103,8 +126,10 @@ export default function QuickNumpadModal({
 
   const activeCard = useMemo(() => {
     if (isCardIndependent || !selectedCardId) return undefined;
-    return cards.find((c) => c.id === selectedCardId);
-  }, [cards, selectedCardId, isCardIndependent]);
+    const found = cards.find((c) => c.id === selectedCardId);
+    if (found && isIncomeMode && found.kind === 'credit') return undefined;
+    return found;
+  }, [cards, selectedCardId, isCardIndependent, isIncomeMode]);
 
   const handleToggleCardIndependent = () => {
     setError('');
@@ -174,6 +199,24 @@ export default function QuickNumpadModal({
       return;
     }
 
+    if (isIncomeMode) {
+      if (!onSaveIncome) {
+        setError('Gelir ekleme bu ekranda kullanılamıyor.');
+        return;
+      }
+      onSaveIncome({
+        name: 'Gelir',
+        amount: parsed,
+        payDay: new Date().getDate(),
+        isRecurring: false,
+        isConfirmed: true,
+        cardId: activeCard?.id,
+        applyToCard: Boolean(activeCard),
+      });
+      onClose();
+      return;
+    }
+
     if (activeCard) {
       if (activeCard.kind === 'credit') {
         const avail = getCreditAvailableLimit(activeCard);
@@ -195,8 +238,8 @@ export default function QuickNumpadModal({
     onSaveDailyExpense({
       dateKey: todayKey,
       amount: parsed,
-      category: 'Diğer',
-      note: 'Gider',
+      category: selectedCategory,
+      note: selectedCategory === 'Diğer' ? 'Gider' : selectedCategory,
       cardId: activeCard?.id,
       deductFromCard: Boolean(activeCard && !isCredit),
       deductFromCredit: Boolean(activeCard && isCredit),
@@ -217,10 +260,10 @@ export default function QuickNumpadModal({
         <View style={styles.headerRow}>
           <View style={styles.flexShrink1}>
             <Text style={styles.title} numberOfLines={1}>
-              Hızlı Harcama
+              {isIncomeMode ? 'Hızlı Gelir' : 'Hızlı Harcama'}
             </Text>
             <Text style={styles.subtitle} numberOfLines={1}>
-              {formatDateLabel(todayKey)} · Düz "Gider" olarak işlenir
+              {formatDateLabel(todayKey)} · Düz "{isIncomeMode ? 'Gelir' : 'Gider'}" olarak işlenir
             </Text>
           </View>
           <Pressable
@@ -236,6 +279,58 @@ export default function QuickNumpadModal({
             <Ionicons name="close" size={18} color={COLORS.text} />
           </Pressable>
         </View>
+
+        {/* Gider | Gelir Geçişi */}
+        {onSaveIncome ? (
+          <View style={styles.modeRow}>
+            <Pressable
+              style={[styles.modeBtn, !isIncomeMode && styles.modeBtnExpenseActive]}
+              onPress={() => {
+                setError('');
+                setMode('expense');
+              }}
+              accessibilityRole="button"
+              accessibilityState={{ selected: !isIncomeMode }}
+            >
+              <Ionicons
+                name="arrow-down-outline"
+                size={15}
+                color={!isIncomeMode ? COLORS.red : COLORS.subtext}
+              />
+              <Text
+                style={[
+                  styles.modeBtnText,
+                  !isIncomeMode && { color: COLORS.red, fontWeight: '700' },
+                ]}
+              >
+                Gider
+              </Text>
+            </Pressable>
+            <Pressable
+              style={[styles.modeBtn, isIncomeMode && styles.modeBtnIncomeActive]}
+              onPress={() => {
+                setError('');
+                setMode('income');
+              }}
+              accessibilityRole="button"
+              accessibilityState={{ selected: isIncomeMode }}
+            >
+              <Ionicons
+                name="arrow-up-outline"
+                size={15}
+                color={isIncomeMode ? COLORS.green : COLORS.subtext}
+              />
+              <Text
+                style={[
+                  styles.modeBtnText,
+                  isIncomeMode && { color: COLORS.green, fontWeight: '700' },
+                ]}
+              >
+                Gelir
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
 
         {/* Canlı Bakiye & Limit Mini Bandı */}
         <View style={styles.miniBalanceStrip}>
@@ -349,13 +444,13 @@ export default function QuickNumpadModal({
             </Pressable>
           </View>
 
-          {cards.length > 0 ? (
+          {visibleCards.length > 0 ? (
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
               contentContainerStyle={styles.cardScrollRow}
             >
-              {cards.map((c) => {
+              {visibleCards.map((c) => {
                 const active = !isCardIndependent && selectedCardId === c.id;
                 const isCredit = c.kind === 'credit';
                 const valText = privacyMode
@@ -392,6 +487,37 @@ export default function QuickNumpadModal({
             </ScrollView>
           ) : null}
         </View>
+
+        {/* Opsiyonel Mini Kategori Şeridi (Sadece Gider modunda) */}
+        {!isIncomeMode ? (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.cardScrollRow}
+          >
+            {QUICK_CATEGORIES.map((cat) => {
+              const active = selectedCategory === cat.key;
+              return (
+                <Pressable
+                  key={cat.key}
+                  style={[styles.catPill, active && styles.catPillActive]}
+                  onPress={() => setSelectedCategory(cat.key)}
+                >
+                  <Ionicons
+                    name={cat.icon}
+                    size={13}
+                    color={active ? COLORS.primary : COLORS.subtext}
+                  />
+                  <Text
+                    style={[styles.catPillText, active && styles.catPillTextActive]}
+                  >
+                    {cat.key}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        ) : null}
 
         {error ? <Text style={styles.errorText}>{error}</Text> : null}
 
@@ -432,7 +558,9 @@ export default function QuickNumpadModal({
           accessibilityLabel="Bugüne kaydet"
         >
           <Ionicons name="flash" size={17} color={COLORS.ctaText} />
-          <Text style={styles.saveCtaText}>Bugüne Kaydet</Text>
+          <Text style={styles.saveCtaText}>
+            {isIncomeMode ? 'Bugüne Gelir Kaydet' : 'Bugüne Kaydet'}
+          </Text>
         </Pressable>
       </ScrollView>
     </AppModal>
@@ -460,11 +588,10 @@ const createStyles = (
       gap: 10,
     },
     title: {
-      fontFamily: FONT_FAMILY,
+      ...fontWeightStyle('800'),
       color: COLORS.text,
-      fontSize: 18,
-      fontWeight: '700',
-      letterSpacing: -0.3,
+      fontSize: 19,
+      letterSpacing: -0.45,
     },
     subtitle: {
       fontFamily: FONT_FAMILY,
@@ -527,11 +654,10 @@ const createStyles = (
       gap: 6,
     },
     amountBigText: {
-      fontFamily: FONT_FAMILY,
+      ...fontWeightStyle('800'),
       color: COLORS.text,
-      fontSize: isCompactScreen ? 40 : 46,
-      fontWeight: '700',
-      letterSpacing: -1.5,
+      fontSize: isCompactScreen ? 44 : 52,
+      letterSpacing: -2.0,
       fontVariant: ['tabular-nums'],
     },
     amountBigPlaceholder: {
@@ -542,6 +668,34 @@ const createStyles = (
       color: COLORS.subtext,
       fontSize: isCompactScreen ? 22 : 26,
       fontWeight: '600',
+    },
+    modeRow: {
+      flexDirection: 'row',
+      backgroundColor: COLORS.neutralSoft,
+      borderRadius: 999,
+      padding: 4,
+      gap: 4,
+    },
+    modeBtn: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 5,
+      paddingVertical: 9,
+      borderRadius: 999,
+    },
+    modeBtnExpenseActive: {
+      backgroundColor: COLORS.redSoft,
+    },
+    modeBtnIncomeActive: {
+      backgroundColor: COLORS.greenSoft,
+    },
+    modeBtnText: {
+      fontFamily: FONT_FAMILY,
+      fontSize: 13,
+      fontWeight: '600',
+      color: COLORS.subtext,
     },
     quickChipRow: {
       flexDirection: 'row',
@@ -649,6 +803,31 @@ const createStyles = (
       color: COLORS.primary,
       fontWeight: '700',
     },
+    catPill: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      backgroundColor: isDark ? 'rgba(255,255,255,0.04)' : COLORS.neutralSoft,
+      borderWidth: 1,
+      borderColor: COLORS.border,
+      paddingHorizontal: 10,
+      paddingVertical: 6,
+      borderRadius: 999,
+    },
+    catPillActive: {
+      backgroundColor: COLORS.primarySoft,
+      borderColor: COLORS.primary,
+    },
+    catPillText: {
+      fontFamily: FONT_FAMILY,
+      color: COLORS.subtext,
+      fontSize: 11.5,
+      fontWeight: '500',
+    },
+    catPillTextActive: {
+      color: COLORS.primary,
+      fontWeight: '700',
+    },
     errorText: {
       fontFamily: FONT_FAMILY,
       color: COLORS.red,
@@ -667,10 +846,10 @@ const createStyles = (
       flex: 1,
       height: isCompactScreen ? 46 : 52,
       borderRadius: 16,
-      backgroundColor: isDark ? 'rgba(255,255,255,0.065)' : COLORS.neutralSoft,
+      backgroundColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.68)',
       borderWidth: 1,
       borderColor: COLORS.border,
-      borderTopColor: isDark ? 'rgba(255,255,255,0.16)' : COLORS.border,
+      borderTopColor: isDark ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,1)',
       alignItems: 'center',
       justifyContent: 'center',
       ...LIQUID_GLASS_WEB,
@@ -681,10 +860,9 @@ const createStyles = (
       transform: [{ scale: 0.96 }],
     },
     numKeyText: {
-      fontFamily: FONT_FAMILY,
+      ...fontWeightStyle('700'),
       color: COLORS.text,
-      fontSize: isCompactScreen ? 20 : 22,
-      fontWeight: '600',
+      fontSize: isCompactScreen ? 21 : 23,
       fontVariant: ['tabular-nums'],
     },
     saveCta: {

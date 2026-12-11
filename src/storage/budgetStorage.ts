@@ -372,6 +372,20 @@ function normalizeMonth(monthKey: string, raw?: Partial<MonthData>): MonthData {
         ? raw.paidDebtAmount
         : 0,
     baselineAnchor: raw?.baselineAnchor,
+    noSpendDays:
+      raw?.noSpendDays && typeof raw.noSpendDays === 'object' ? raw.noSpendDays : {},
+    dailyLimitSnapshots:
+      raw?.dailyLimitSnapshots && typeof raw.dailyLimitSnapshots === 'object'
+        ? raw.dailyLimitSnapshots
+        : {},
+    schoolMealDays:
+      raw?.schoolMealDays && typeof raw.schoolMealDays === 'object'
+        ? raw.schoolMealDays
+        : {},
+    reminderLogs:
+      raw?.reminderLogs && typeof raw.reminderLogs === 'object'
+        ? raw.reminderLogs
+        : {},
   };
 }
 
@@ -518,8 +532,14 @@ export async function loadAppState(): Promise<AppState> {
   try {
     const raw = await AsyncStorage.getItem(STORAGE_KEY);
     if (!raw) return createInitialState();
+    return hydrateAppState(JSON.parse(raw) as Partial<AppState>);
+  } catch {
+    return createInitialState();
+  }
+}
 
-    const parsed = JSON.parse(raw) as Partial<AppState>;
+export function hydrateAppState(parsed: Partial<AppState>): AppState {
+  try {
     const currentKey = getCurrentMonthKey();
     const rawMonths =
       parsed && typeof parsed.months === 'object' && parsed.months !== null
@@ -559,6 +579,25 @@ export async function loadAppState(): Promise<AppState> {
         parsed.lastUsedExpenseSourceType === 'debit'
           ? parsed.lastUsedExpenseSourceType
           : undefined,
+      themeMode:
+        parsed.themeMode === 'light' ||
+        parsed.themeMode === 'dark' ||
+        parsed.themeMode === 'system'
+          ? parsed.themeMode
+          : undefined,
+      notificationSettings:
+        parsed.notificationSettings &&
+        typeof parsed.notificationSettings === 'object'
+          ? {
+              ...parsed.notificationSettings,
+              customReminders: Array.isArray(
+                parsed.notificationSettings.customReminders
+              )
+                ? parsed.notificationSettings.customReminders
+                : [],
+            }
+          : undefined,
+      autoCountPastNoSpendDays: Boolean(parsed.autoCountPastNoSpendDays),
     };
 
     return ensureMonthExists(hydrated, currentKey);

@@ -1,3 +1,4 @@
+import { BlurView } from 'expo-blur';
 import { ReactNode, useEffect, useRef } from 'react';
 import {
   Animated,
@@ -18,8 +19,7 @@ interface AppModalProps {
 }
 
 /**
- * Sabit arka plan karartısı (fade) üzerinde içerik kartını kaydırarak açan modal.
- * Mobil alt güvenli alan (safe area) ve Açık/Koyu tema ile tam uyumludur.
+ * Sabit arka plan karartısı (fade) üzerinde buzlu cam (Glassmorphism) alt çekmece açan modal.
  */
 export default function AppModal({
   visible,
@@ -44,6 +44,22 @@ export default function AppModal({
     }
   }, [visible, translateY]);
 
+  const sheetInner = (
+    <>
+      <Animated.View
+        style={[
+          handleStyles.handle,
+          {
+            backgroundColor: isDark
+              ? 'rgba(255, 255, 255, 0.28)'
+              : 'rgba(15, 23, 42, 0.18)',
+          },
+        ]}
+      />
+      {children}
+    </>
+  );
+
   const sheet = (
     <Animated.View
       style={[
@@ -54,17 +70,14 @@ export default function AppModal({
         },
       ]}
     >
-      <Animated.View
-        style={[
-          handleStyles.handle,
-          {
-            backgroundColor: isDark
-              ? 'rgba(255, 255, 255, 0.22)'
-              : 'rgba(15, 23, 42, 0.16)',
-          },
-        ]}
-      />
-      {children}
+      {Platform.OS !== 'web' ? (
+        <BlurView
+          intensity={56}
+          tint={isDark ? 'systemChromeMaterialDark' : 'systemChromeMaterialLight'}
+          style={StyleSheet.absoluteFill}
+        />
+      ) : null}
+      {sheetInner}
     </Animated.View>
   );
 
@@ -107,7 +120,7 @@ export default function AppModal({
 
 const handleStyles = StyleSheet.create({
   handle: {
-    width: 40,
+    width: 42,
     height: 4,
     borderRadius: 999,
     alignSelf: 'center',

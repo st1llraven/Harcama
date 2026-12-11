@@ -11,12 +11,14 @@ import {
 } from 'react-native';
 import {
   FONT_FAMILY,
+  fontWeightStyle,
   LIQUID_GLASS_WEB,
   ThemeColors,
   useAppTheme,
 } from '../theme/styles';
 import CheckToggle from './CheckToggle';
 import LiquidBackdrop from './LiquidBackdrop';
+import SpendingChart from './SpendingChart';
 import {
   AppState,
   CardItem,
@@ -64,6 +66,7 @@ interface Props {
   lastUsedExpenseCardId?: string;
   lastUsedExpenseSourceType?: ExpenseChargeSourceType;
   privacyMode?: boolean;
+  autoCountPastNoSpendDays?: boolean;
   onOpenQuickNumpad?: () => void;
   onOpenSettings: () => void;
   onNavigateTab: (tab: TabKey) => void;
@@ -73,6 +76,7 @@ interface Props {
   onToggleSubscriptionCharged: (subId: string, deductWhenCharging?: boolean) => void;
   onSaveDailyExpense: (input: DailyExpenseSaveInput) => void;
   onDeleteExpenseDetail: (dateKey: string, itemId: string) => void;
+  onToggleNoSpendDay?: (dateKey: string, dailyLimit?: number) => void;
 }
 
 function sanitizeNumericTyping(nextText: string, prevText: string): string {
@@ -137,6 +141,7 @@ export default function OverviewTab({
   lastUsedExpenseCardId,
   lastUsedExpenseSourceType,
   privacyMode = false,
+  autoCountPastNoSpendDays = false,
   onOpenQuickNumpad,
   onOpenSettings,
   onNavigateTab,
@@ -146,6 +151,7 @@ export default function OverviewTab({
   onToggleSubscriptionCharged,
   onSaveDailyExpense,
   onDeleteExpenseDetail,
+  onToggleNoSpendDay,
 }: Props) {
   const { colors: COLORS, sharedStyles, isDark } = useAppTheme();
   const { width: windowWidth } = useWindowDimensions();
@@ -578,6 +584,50 @@ export default function OverviewTab({
     isFutureMonth ? projectedRemainingBudget : totalCashOnHand
   );
 
+  // Dinamik Harcamasız Gün & Limitten Az Harcanan Gün Hesabı (her gün kendi limit snapshot'ı ile)
+  const dayPerformanceStats = useMemo(() => {
+    const daysInMonth = getDaysInMonth(month.monthKey);
+    const todayNum = isCurrentMonth ? new Date().getDate() : daysInMonth;
+    const endDay = isFutureMonth ? 0 : todayNum;
+    let noSpendCount = 0;
+    let underLimitCount = 0;
+
+    for (let d = 1; d <= endDay; d += 1) {
+      const dKey = `${month.monthKey}-${pad2(d)}`;
+      const spent = month.dailyExpenses[dKey]?.amount ?? 0;
+      const markedNoSpend = Boolean(month.noSpendDays?.[dKey]);
+      if (spent === 0) {
+        if (
+          markedNoSpend ||
+          (autoCountPastNoSpendDays && (!isCurrentMonth || d < todayNum))
+        ) {
+          noSpendCount += 1;
+        }
+      } else {
+        const snapLimit =
+          month.dailyLimitSnapshots?.[dKey] ??
+          (dKey === todayKey ? dailyBudgetBase : metrics.referenceDailyLimit);
+        if (snapLimit > 0 && spent <= snapLimit) {
+          underLimitCount += 1;
+        }
+      }
+    }
+    return { noSpendCount, underLimitCount };
+  }, [
+    month.monthKey,
+    month.dailyExpenses,
+    month.noSpendDays,
+    month.dailyLimitSnapshots,
+    isCurrentMonth,
+    isFutureMonth,
+    autoCountPastNoSpendDays,
+    todayKey,
+    dailyBudgetBase,
+    metrics.referenceDailyLimit,
+  ]);
+
+  const isTodayNoSpend = Boolean(month.noSpendDays?.[todayKey]);
+
   const isExpDateOlder = Boolean(
     latestBalanceDateKey && expDateKey < latestBalanceDateKey && !expEditingId
   );
@@ -725,7 +775,7 @@ export default function OverviewTab({
           <Pressable style={styles.lowBudgetStrip} onPress={onOpenSettings}>
             <Ionicons name="alert-circle" size={16} color={COLORS.red} />
             <Text style={styles.lowBudgetStripText} numberOfLines={1}>
-              Banka bakiyesi {formatTRY(effectiveThreshold)} alt sınırının altında
+              Banka bakiyesi {fmt(effectiveThreshold)} alt sınırının altında
             </Text>
             <Ionicons name="settings-outline" size={14} color={COLORS.red} />
           </Pressable>
@@ -736,7 +786,7 @@ export default function OverviewTab({
             {dueIncomes.map((inc) => (
               <View key={inc.id} style={styles.dueStripRow}>
                 <Text style={[styles.dueStripText, styles.flexShrink1]} numberOfLines={1}>
-                  Gelir bekliyor: {inc.name} ({formatTRY(inc.amount)})
+                  Gelir bekliyor: {inc.name} ({fmt(inc.amount)})
                 </Text>
                 <Pressable
                   style={styles.dueApproveBtn}
@@ -749,7 +799,7 @@ export default function OverviewTab({
             {dueSubs.map((sub) => (
               <View key={sub.id} style={styles.dueStripRow}>
                 <Text style={[styles.dueStripText, styles.flexShrink1]} numberOfLines={1}>
-                  Abonelik günü: {sub.name} ({formatTRY(sub.amount)})
+                  Abonelik günü: {sub.name} ({fmt(sub.amount)})
                 </Text>
                 <Pressable
                   style={styles.dueApproveBtn}
@@ -774,7 +824,7 @@ export default function OverviewTab({
         >
           <Ionicons name="time-outline" size={16} color={COLORS.amber} />
           <Text style={styles.upcomingStripText} numberOfLines={1}>
-            Yaklaşan: {upcomingPayments.length} ödeme · {formatTRY(upcomingTotal)}
+            Yaklaşan: {upcomingPayments.length} ödeme · {fmt(upcomingTotal)}
           </Text>
           <Ionicons name="chevron-forward" size={15} color={COLORS.subtext} />
         </Pressable>
@@ -839,7 +889,39 @@ export default function OverviewTab({
         </View>
 
         {isCurrentMonth && todayIncomeTotal === 0 && todayTotalOutflow === 0 ? (
-          <Text style={styles.calmEmptyText}>Bugün henüz gelir veya gider yok.</Text>
+          <View style={styles.calmEmptyWrap}>
+            <Text style={styles.calmEmptyText}>
+              {isTodayNoSpend
+                ? 'Harika! Bugün harcama yapılmadı olarak işaretlendi.'
+                : 'Bugün henüz gelir veya gider yok.'}
+            </Text>
+            {onToggleNoSpendDay ? (
+              <Pressable
+                style={({ pressed }) => [
+                  styles.noSpendBtn,
+                  isTodayNoSpend && styles.noSpendBtnActive,
+                  pressed && { opacity: 0.85, transform: [{ scale: 0.97 }] },
+                ]}
+                onPress={() => onToggleNoSpendDay(todayKey, dailyBudgetBase)}
+                accessibilityRole="button"
+                accessibilityLabel="Bugün harcamadım olarak işaretle"
+              >
+                <Ionicons
+                  name={isTodayNoSpend ? 'checkmark-circle' : 'snow-outline'}
+                  size={16}
+                  color={isTodayNoSpend ? COLORS.noSpend : COLORS.text}
+                />
+                <Text
+                  style={[
+                    styles.noSpendBtnText,
+                    isTodayNoSpend && { color: COLORS.noSpend },
+                  ]}
+                >
+                  {isTodayNoSpend ? 'Harcamadım ✓' : 'Bugün Harcamadım'}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
         ) : (
           <View style={styles.summaryTilesRow}>
             <Pressable
@@ -893,6 +975,38 @@ export default function OverviewTab({
           </View>
         )}
       </View>
+
+      {/* Dinamik Gün Performans Özeti (Harcamasız / Limit Altı) */}
+      {!isFutureMonth ? (
+        <View style={styles.dayStatsRow}>
+          <View style={styles.dayStatPill}>
+            <Ionicons name="snow-outline" size={15} color={COLORS.noSpend} />
+            <Text style={styles.dayStatLabel} numberOfLines={1}>
+              Harcamasız Gün
+            </Text>
+            <Text style={[styles.dayStatVal, { color: COLORS.noSpend }]}>
+              {dayPerformanceStats.noSpendCount}
+            </Text>
+          </View>
+          <View style={styles.dayStatPill}>
+            <Ionicons name="shield-checkmark-outline" size={15} color={COLORS.green} />
+            <Text style={styles.dayStatLabel} numberOfLines={1}>
+              Limit Altı Gün
+            </Text>
+            <Text style={[styles.dayStatVal, { color: COLORS.green }]}>
+              {dayPerformanceStats.underLimitCount}
+            </Text>
+          </View>
+        </View>
+      ) : null}
+
+      {/* Harcamaya ve Tarihe Göre Grafik */}
+      <SpendingChart
+        month={month}
+        currentDailyLimit={dailyBudgetBase}
+        referenceDailyLimit={metrics.referenceDailyLimit}
+        privacyMode={privacyMode}
+      />
 
       {/* Aylık Kategori Baloncukları & 2 Sütunlu Gider Kartları */}
       {categoryTotals.length > 0 ? (
@@ -1015,7 +1129,7 @@ export default function OverviewTab({
                         </View>
                         <View style={styles.detailRightActions}>
                           <Text style={[styles.detailAmt, { color: COLORS.green }]}>
-                            +{formatTRY(inc.amount)}
+                            +{fmt(inc.amount)}
                           </Text>
                           <Pressable
                             onPress={() =>
@@ -1058,7 +1172,7 @@ export default function OverviewTab({
                           </Text>
                         </View>
                         <Text style={[styles.detailAmt, { color: COLORS.red }]}>
-                          -{formatTRY(sub.amount)}
+                          -{fmt(sub.amount)}
                         </Text>
                       </View>
                     ))}
@@ -1083,13 +1197,13 @@ export default function OverviewTab({
                           </Pressable>
                           <View style={styles.detailRightActions}>
                             <Text style={[styles.detailAmt, { color: COLORS.red }]}>
-                              -{formatTRY(det.amount)}
+                              -{fmt(det.amount)}
                             </Text>
                             <Pressable
                               onPress={() =>
                                 confirmAction(
                                   'Harcamayı Sil',
-                                  `${formatTRY(det.amount)} silinsin mi?`,
+                                  `${fmt(det.amount)} silinsin mi?`,
                                   () => {
                                     onDeleteExpenseDetail(todayKey, det.id);
                                     if (
@@ -1156,7 +1270,7 @@ export default function OverviewTab({
                     </Text>
                   </View>
                   <Text style={[styles.detailAmt, { color: COLORS.amber }]}>
-                    {formatTRY(up.amount)}
+                    {fmt(up.amount)}
                   </Text>
                 </View>
               ))}
@@ -1357,8 +1471,8 @@ export default function OverviewTab({
                         const active = expCardId === c.id;
                         const valLabel =
                           expSourceType === 'debit'
-                            ? formatTRY(c.balance)
-                            : formatTRY(getCreditAvailableLimit(c));
+                            ? fmt(c.balance)
+                            : fmt(getCreditAvailableLimit(c));
                         return (
                           <Pressable
                             key={c.id}
@@ -1565,7 +1679,7 @@ export default function OverviewTab({
                               active && styles.cardChipTextActive,
                             ]}
                           >
-                            {card.name} ({formatTRY(card.balance)})
+                            {card.name} ({fmt(card.balance)})
                           </Text>
                         </Pressable>
                       );
@@ -1675,7 +1789,7 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean, isNarrow: boolean) =
     fontWeight: '700',
   },
   heroWrap: {
-    backgroundColor: COLORS.heroBg,
+    backgroundColor: 'transparent',
     paddingHorizontal: 18,
     paddingTop: 10,
     paddingBottom: 22,
@@ -1692,7 +1806,7 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean, isNarrow: boolean) =
   },
   pageScroll: {
     flex: 1,
-    backgroundColor: COLORS.bg,
+    backgroundColor: 'transparent',
   },
   pageContent: {
     paddingBottom: 104,
@@ -1710,11 +1824,10 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean, isNarrow: boolean) =
     marginBottom: 18,
   },
   heroLabel: {
-    fontFamily: FONT_FAMILY,
+    ...fontWeightStyle('700'),
     color: COLORS.heroSubtext,
-    fontSize: 12,
-    fontWeight: '700',
-    letterSpacing: 1.1,
+    fontSize: 11,
+    letterSpacing: 1.4,
     textTransform: 'uppercase',
   },
   heroAmountSplitRow: {
@@ -1725,22 +1838,20 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean, isNarrow: boolean) =
     maxWidth: '100%',
   },
   heroAmount: {
-    fontFamily: FONT_FAMILY,
+    ...fontWeightStyle('800'),
     color: COLORS.heroText,
-    fontSize: isNarrow ? 46 : 56,
-    fontWeight: '800',
-    letterSpacing: -2.1,
+    fontSize: isNarrow ? 48 : 58,
+    letterSpacing: -2.4,
     fontVariant: ['tabular-nums'],
     flexShrink: 1,
   },
   heroAmountDec: {
-    fontFamily: FONT_FAMILY,
+    ...fontWeightStyle('600'),
     color: COLORS.heroMuted,
-    fontSize: isNarrow ? 23 : 28,
-    fontWeight: '600',
+    fontSize: isNarrow ? 22 : 26,
     letterSpacing: -0.6,
     fontVariant: ['tabular-nums'],
-    marginLeft: 1,
+    marginLeft: 2,
   },
   limitPill: {
     flexDirection: 'row',
@@ -1806,11 +1917,10 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean, isNarrow: boolean) =
     flexShrink: 1,
   },
   dailyHeroAmount: {
-    fontFamily: FONT_FAMILY,
+    ...fontWeightStyle('800'),
     color: COLORS.heroText,
-    fontSize: 20.5,
-    fontWeight: '800',
-    letterSpacing: -0.5,
+    fontSize: 22,
+    letterSpacing: -0.6,
     fontVariant: ['tabular-nums'],
     flexShrink: 0,
   },
@@ -1956,10 +2066,9 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean, isNarrow: boolean) =
     flexShrink: 1,
   },
   tileAmount: {
-    fontFamily: FONT_FAMILY,
-    fontSize: 20,
-    fontWeight: '700',
-    letterSpacing: -0.5,
+    ...fontWeightStyle('700'),
+    fontSize: 21,
+    letterSpacing: -0.55,
     fontVariant: ['tabular-nums'],
     marginTop: 6,
   },
@@ -2157,16 +2266,24 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean, isNarrow: boolean) =
     borderRadius: 26,
     overflow: 'hidden',
     backgroundColor: COLORS.card,
-    shadowColor: '#0F172A',
-    shadowOpacity: 0.05,
-    shadowRadius: 14,
-    shadowOffset: { width: 0, height: 4 },
-    elevation: 2,
+    borderWidth: 1,
+    borderColor: isDark
+      ? 'rgba(255, 255, 255, 0.11)'
+      : 'rgba(255, 255, 255, 0.88)',
+    borderTopColor: isDark
+      ? 'rgba(255, 255, 255, 0.22)'
+      : 'rgba(255, 255, 255, 1)',
+    shadowColor: isDark ? '#000000' : '#1E3A8A',
+    shadowOpacity: isDark ? 0.36 : 0.08,
+    shadowRadius: 22,
+    shadowOffset: { width: 0, height: 10 },
+    elevation: 4,
+    ...LIQUID_GLASS_WEB,
   },
   bubbleHero: {
-    backgroundColor: COLORS.heroBg,
+    backgroundColor: 'transparent',
     padding: 16,
-    paddingBottom: 26,
+    paddingBottom: 18,
     overflow: 'hidden',
   },
   bubbleHeaderRow: {
@@ -2221,10 +2338,11 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean, isNarrow: boolean) =
     marginTop: 1,
   },
   bubbleBottomSheet: {
-    backgroundColor: COLORS.card,
-    borderTopLeftRadius: 26,
-    borderTopRightRadius: 26,
-    marginTop: -16,
+    backgroundColor: 'transparent',
+    borderTopWidth: 1,
+    borderTopColor: isDark
+      ? 'rgba(255, 255, 255, 0.10)'
+      : 'rgba(15, 23, 42, 0.08)',
     padding: 18,
   },
   bubbleSheetHeader: {
@@ -2238,10 +2356,9 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean, isNarrow: boolean) =
     color: COLORS.primary,
   },
   bubbleTotalAmount: {
-    fontFamily: FONT_FAMILY,
-    fontSize: 32,
-    fontWeight: '800',
-    letterSpacing: -1.0,
+    ...fontWeightStyle('800'),
+    fontSize: 34,
+    letterSpacing: -1.1,
     fontVariant: ['tabular-nums'],
     color: COLORS.text,
     marginTop: 4,
@@ -2256,6 +2373,8 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean, isNarrow: boolean) =
     flexBasis: '46.5%',
     flexGrow: 1,
     backgroundColor: COLORS.neutralSoft,
+    borderWidth: 1,
+    borderColor: COLORS.border,
     borderRadius: 18,
     padding: 14,
     gap: 6,
@@ -2272,6 +2391,62 @@ const createStyles = (COLORS: ThemeColors, isDark: boolean, isNarrow: boolean) =
     fontWeight: '600',
     color: COLORS.subtext,
     flexShrink: 1,
+  },
+  calmEmptyWrap: {
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 6,
+  },
+  noSpendBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: COLORS.neutralSoft,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+    borderRadius: 999,
+  },
+  noSpendBtnActive: {
+    backgroundColor: COLORS.noSpendSoft,
+    borderColor: COLORS.noSpend,
+  },
+  noSpendBtnText: {
+    fontFamily: FONT_FAMILY,
+    fontSize: 13,
+    fontWeight: '700',
+    color: COLORS.text,
+  },
+  dayStatsRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  dayStatPill: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: COLORS.card,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 18,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
+  },
+  dayStatLabel: {
+    fontFamily: FONT_FAMILY,
+    fontSize: 12,
+    fontWeight: '600',
+    color: COLORS.subtext,
+    flex: 1,
+    minWidth: 0,
+  },
+  dayStatVal: {
+    fontFamily: FONT_FAMILY,
+    fontSize: 16,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
   },
   categoryGridAmt: {
     fontFamily: FONT_FAMILY,
