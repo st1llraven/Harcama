@@ -1,0 +1,59 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Expo Prebuild (Android)
+        run: npx expo prebuild --platform android --no-install
+
+      - name: Build Android Release APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Prepare & Verify Signed APK
+        run: |
+          APK_PATH=$(find android/app/build/outputs/apk/release -maxdepth 1 -name "*.apk" | head -n 1)
+          echo "Found APK: $APK_PATH"
+          cp "$APK_PATH" harcama-android.apk
+          if [[ "$APK_PATH" == *"unsigned"* ]]; then
+            keytool -genkey -v -keystore release-temp.keystore -alias harcama -keyalg RSA -keysize 2048 -validity 10000 -storepass harcama123 -keypass harcama123 -dname "CN=Harcama,O=App,C=TR"
+            APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+            "$APKSIGNER" sign --ks release-temp.keystore --ks-pass pass:harcama123 --key-pass pass:harcama123 --out harcama-android.apk "$APK_PATH"
+          fi
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: harcama-android-apk
+          path: harcama-android.apk
+          if-no-files-found: error
+          retention-days: 14
